@@ -3,7 +3,6 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
-
 /// Opens a Stripe Checkout URL inside the app.
 ///
 /// The backend's success_url is:
@@ -17,13 +16,15 @@ import 'package:webview_flutter/webview_flutter.dart';
 /// ```dart
 /// Get.to(() => StripeWebViewScreen(
 ///   checkoutUrl: result.checkoutUrl!,
-///   onSuccess: () { /* navigate home */ },
+///   onSuccess: (sessionId) { /* confirm the payment */ },
 ///   onCancel:  () { /* pop back to plan screen */ },
 /// ));
 /// ```
 class StripeWebViewScreen extends StatefulWidget {
   final String checkoutUrl;
-  final Function? onSuccess;
+
+  /// Called with the `session_id` from Stripe's success URL.
+  final void Function(String? sessionId)? onSuccess;
   final VoidCallback? onCancel;
 
   const StripeWebViewScreen({
@@ -120,20 +121,7 @@ class _StripeWebViewScreenState extends State<StripeWebViewScreen> {
       if (navigator.canPop()) navigator.pop();
 
       if (success) {
-        final callback = widget.onSuccess;
-        if (callback != null) {
-          if (callback is void Function(String?)) {
-            callback(sessionId);
-          } else if (callback is VoidCallback) {
-            callback();
-          } else {
-            try {
-              (callback as dynamic)(sessionId);
-            } catch (_) {
-              (callback as dynamic)();
-            }
-          }
-        }
+        widget.onSuccess?.call(sessionId);
       } else {
         widget.onCancel?.call();
       }

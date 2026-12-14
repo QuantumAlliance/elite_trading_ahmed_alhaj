@@ -3,191 +3,141 @@ import '../../core/exceptions/app_exceptions.dart';
 import '../../core/services/api_service.dart';
 import 'data/model/subscription_models.dart';
 
-/// Handles all subscription & payment API calls.
-///
-/// Maps 1-to-1 to backend routes in:
-///   backend/src/modules/basic_modules/subscription/subscription.route.ts
+/// Raw subscription API calls, one method per endpoint. No caching here: use
+/// [SubscriptionRepository], which makes sure each call runs only when needed.
 class SubscriptionService {
   final ApiService _api;
 
   SubscriptionService({ApiService? apiService})
       : _api = apiService ?? ApiService();
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 1. GET ALL SUBSCRIPTION PLANS (public)
-  // GET /api/v1/subscription
-  // ──────────────────────────────────────────────────────────────────────────
+  /// GET /api/v1/subscription (public). Each plan carries `pricing` with
+  /// both its monthly and yearly price, so one call serves both tabs.
   Future<List<SubscriptionPlan>> getPlans() async {
-    final response = await _api.get(ApiEndpoints.getSubscriptions);
-    _assertSuccess(response.data, 'Failed to load subscription plans.');
-    final list = response.data['data'] as List? ?? [];
-    return list
-        .map((e) => SubscriptionPlan.fromJson(e as Map<String, dynamic>))
-        .toList();
+    final data =
+        await _get(ApiEndpoints.getSubscriptions, 'Failed to load plans.');
+    return data is List
+        ? data
+            .whereType<Map>()
+            .map((e) => SubscriptionPlan.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : const [];
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 1b. GET ONE PLAN (public)
-  // GET /api/v1/subscription/:id
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<SubscriptionPlan> getPlanById(String id) async {
-    final response = await _api.get(ApiEndpoints.getSubscriptionById(id));
-    _assertSuccess(response.data, 'Failed to load the plan.');
-    final data = response.data['data'];
-    if (data is! Map<String, dynamic>) {
-      throw ServerException('Plan not found.', null);
-    }
-    return SubscriptionPlan.fromJson(data);
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // 2. GET TRIAL CONFIG (public)
-  // GET /api/v1/subscription/trial-config
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<TrialConfigModel> getTrialConfig() async {
-    final response = await _api.get(ApiEndpoints.trialConfig);
-    _assertSuccess(response.data, 'Failed to load trial config.');
-    final data = response.data['data'] as Map<String, dynamic>? ?? {};
-    return TrialConfigModel.fromJson(data);
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // 3. GET USER TRIAL STATUS (protected)
-  // GET /api/v1/subscription/user/trial-status
-  // ──────────────────────────────────────────────────────────────────────────
-  Future<TrialStatusModel> getTrialStatus() async {
-    final response = await _api.get(ApiEndpoints.userTrialStatus);
-    _assertSuccess(response.data, 'Failed to load trial status.');
-    final data = response.data['data'] as Map<String, dynamic>? ?? {};
-    return TrialStatusModel.fromJson(data);
-  }
-
-  // ──────────────────────────────────────────────────────────────────────────
-  // 4. GET USER'S CURRENT ACTIVE SUBSCRIPTION (protected)
-  // GET /api/v1/subscription/user/current
-  // ──────────────────────────────────────────────────────────────────────────
+  /// GET /api/v1/subscription/user/current: the plan the user has access to
+  /// (paid, trial or promo), or null when they have none.
   Future<PurchaseModel?> getCurrentSubscription() async {
-    final response = await _api.get(ApiEndpoints.userCurrentSubscription);
-    _assertSuccess(response.data, 'Failed to load current subscription.');
-    final data = response.data['data'];
-    if (data is! Map<String, dynamic>) return null;
-    return PurchaseModel.fromJson(data);
+    final data = await _get(ApiEndpoints.userCurrentSubscription,
+        'Failed to load your subscription.');
+    return data is Map
+        ? PurchaseModel.fromJson(Map<String, dynamic>.from(data))
+        : null;
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 5. GET ALL USER PURCHASES (protected)
-  // GET /api/v1/subscription/user/purchases
-  // ──────────────────────────────────────────────────────────────────────────
+  /// GET /api/v1/subscription/user/purchases: every purchase, newest first.
   Future<List<PurchaseModel>> getUserPurchases() async {
-    final response = await _api.get(ApiEndpoints.userPurchases);
-    _assertSuccess(response.data, 'Failed to load purchases.');
-    final list = response.data['data'] as List? ?? [];
-    return list
-        .map((e) => PurchaseModel.fromJson(e as Map<String, dynamic>))
-        .toList();
+    final data = await _get(
+        ApiEndpoints.userPurchases, 'Failed to load your purchases.');
+    final list = data is List
+        ? data
+            .whereType<Map>()
+            .map((e) => PurchaseModel.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : <PurchaseModel>[];
+    // Newest purchase first. Not by updatedAt: ending a plan on a switch
+    // touches the old purchase and would put it above the new one.
+    list.sort((a, b) => b.startDate.compareTo(a.startDate));
+    return list;
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 6. INITIATE PURCHASE  (protected)
-  // POST /api/v1/subscription/purchase/initiate
-  // Body: { subscriptionId, isFreeTrial, couponCode?, billingCycle? }
-  //
-  // Returns:
-  //   • isFreeTrial=true  → paymentRequired=false, subscription activated
-  //   • paid w/ 100% coupon → paymentRequired=false, subscription activated
-  //   • paid              → paymentRequired=true, checkoutUrl = Stripe URL
-  // ──────────────────────────────────────────────────────────────────────────
+  /// GET /api/v1/subscription/user/trial-status
+  Future<TrialStatusModel> getTrialStatus() async {
+    final data = await _get(
+        ApiEndpoints.userTrialStatus, 'Failed to load trial status.');
+    return TrialStatusModel.fromJson(
+        data is Map ? Map<String, dynamic>.from(data) : const {});
+  }
+
+  /// GET /api/v1/subscription/trial-config (public)
+  Future<TrialConfigModel> getTrialConfig() async {
+    final data =
+        await _get(ApiEndpoints.trialConfig, 'Failed to load trial details.');
+    return TrialConfigModel.fromJson(
+        data is Map ? Map<String, dynamic>.from(data) : const {});
+  }
+
+  /// POST /api/v1/subscription/purchase/initiate
+  ///
+  /// Paid plans answer with a Stripe `checkoutUrl` and `sessionId`. A free
+  /// trial or a 100% coupon answers with the purchase already active.
   Future<PurchaseResult> initiatePurchase({
     required String subscriptionId,
-    required bool isFreeTrial,
+    required BillingCycle billingCycle,
+    bool isFreeTrial = false,
     String? couponCode,
-    String billingCycle = 'monthly',
   }) async {
     final body = <String, dynamic>{
       'subscriptionId': subscriptionId,
+      'billingCycle': billingCycle.api,
       'isFreeTrial': isFreeTrial,
-      'billingCycle': billingCycle,
+      if (couponCode != null && couponCode.isNotEmpty) 'couponCode': couponCode,
     };
-    if (couponCode != null && couponCode.isNotEmpty) {
-      body['couponCode'] = couponCode;
-    }
-
     final response = await _api.post(ApiEndpoints.initiatePurchase, data: body);
-    _assertSuccess(response.data, 'Purchase initiation failed.');
-    final data = response.data['data'] as Map<String, dynamic>? ?? {};
-    return PurchaseResult.fromJson(data);
+    final data = _data(response.data, 'Could not start the purchase.');
+    return PurchaseResult.fromJson(
+        data is Map ? Map<String, dynamic>.from(data) : const {});
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 6b. VERIFY CHECKOUT (protected)
-  // GET /api/v1/subscription/purchase/verify/:sessionId
-  //
-  // Checks the session with Stripe and activates it immediately when paid,
-  // so the app doesn't have to wait for the webhook.
-  // ──────────────────────────────────────────────────────────────────────────
+  /// GET /api/v1/subscription/purchase/verify/:sessionId
+  ///
+  /// Asks the backend to check the Stripe session. It activates the plan
+  /// right away when paid, without waiting for Stripe's webhook.
   Future<CheckoutVerification> verifyCheckout(String sessionId) async {
-    final response = await _api.get(ApiEndpoints.verifyPurchase(sessionId));
-    _assertSuccess(response.data, 'Could not verify the payment.');
-    final data = response.data['data'];
-    if (data is! Map<String, dynamic>) {
+    final data = await _get(ApiEndpoints.verifyPurchase(sessionId),
+        'Could not verify the payment.');
+    if (data is! Map) {
       throw ServerException('Could not verify the payment.', null);
     }
-    return CheckoutVerification.fromJson(data);
+    return CheckoutVerification.fromJson(Map<String, dynamic>.from(data));
   }
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // 7. VALIDATE COUPON
-  // POST /api/v1/coupon/validate   Body: { code }
-  //
-  // Responds 400 + success:false with the reason when the code is invalid,
-  // exhausted or expired.
-  // ──────────────────────────────────────────────────────────────────────────
+  /// POST /api/v1/coupon/validate
   Future<CouponModel> validateCoupon(String code) async {
     final response = await _api.post(
       ApiEndpoints.validateCoupon,
       data: {'code': code.trim().toUpperCase()},
     );
-    _assertSuccess(response.data, 'Invalid coupon code.');
-    final data = response.data['data'] as Map<String, dynamic>?;
-    if (data == null) {
-      throw ServerException('Invalid coupon code.', null);
-    }
-    return CouponModel.fromJson(data);
+    final data = _data(response.data, 'Invalid coupon code.');
+    if (data is! Map) throw ServerException('Invalid coupon code.', null);
+    return CouponModel.fromJson(Map<String, dynamic>.from(data));
   }
 
-  // NOTE: Payment confirmation is done only by Stripe calling the backend's
-  // /stripe/webhook with a signature made from the secret held on the server.
-  // The app must never sign or send webhook events itself.
+  // ─── Helpers ─────────────────────────────────────────────────────────────
 
-  // ──────────────────────────────────────────────────────────────────────────
-  // Helper
-  // ──────────────────────────────────────────────────────────────────────────
-  void _assertSuccess(dynamic responseData, String fallback) {
-    if (responseData is Map<String, dynamic>) {
-      if (responseData['success'] == false) {
-        final sources = responseData['errorSources'] ??
-            responseData['errorSoures'] ??
-            responseData['errorMessages'];
-        if (sources is List && sources.isNotEmpty) {
-          final messages = <String>[];
-          for (final item in sources) {
-            if (item is Map<String, dynamic>) {
-              final msg = item['message'];
-              if (msg is String && msg.trim().isNotEmpty) {
-                messages.add(msg.trim());
-              }
-            } else if (item is String && item.trim().isNotEmpty) {
-              messages.add(item.trim());
-            }
-          }
-          if (messages.isNotEmpty) {
-            throw ServerException(messages.join('. '), null);
-          }
-        }
-        final msg = responseData['message'] as String?;
-        throw ServerException(
-            msg?.isNotEmpty == true ? msg! : fallback, null);
-      }
+  Future<Object?> _get(String path, String fallback) async {
+    final response = await _api.get(path);
+    return _data(response.data, fallback);
+  }
+
+  /// Returns `data` from `{ success, message, data }`, or throws the
+  /// backend's message when success is false.
+  Object? _data(Object? body, String fallback) {
+    if (body is! Map) return null;
+    if (body['success'] == false) {
+      final sources = body['errorSources'];
+      final messages = sources is List
+          ? sources
+              .map((e) => e is Map ? e['message']?.toString() : e?.toString())
+              .whereType<String>()
+              .map((m) => m.trim())
+              .where((m) => m.isNotEmpty)
+              .toSet()
+          : const <String>{};
+      final message = messages.isNotEmpty
+          ? messages.join('. ')
+          : body['message']?.toString() ?? '';
+      throw ServerException(message.isNotEmpty ? message : fallback, null);
     }
+    return body['data'];
   }
 }

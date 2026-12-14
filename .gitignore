@@ -17,7 +17,6 @@ migrate_working_dir/
 *.ipr
 *.iws
 .idea/
-.vscode/
 
 # Flutter/Dart/Pub
 **/doc/api/
@@ -49,8 +48,6 @@ migrate_working_dir/
 *.p12
 *.pem
 **/android/key.properties
-.env
-.env.*
 
 # Symbolication / obfuscation
 app.*.symbols
@@ -63,3 +60,4 @@ app.*.map.json
 
 # Node (this is a Flutter app; node files here are not expected)
 node_modules/
+config.bat

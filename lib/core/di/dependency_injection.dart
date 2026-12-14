@@ -7,6 +7,7 @@ import '../../features/history/presentation/container/history_container.dart';
 import '../../features/notification/presentation/controller/notification_controller.dart';
 import '../../features/profile/controller/profile_controller.dart';
 import '../../features/signals/presentation/controller/signal_controller.dart';
+import '../../features/subcriptions/data/subscription_repository.dart';
 import '../../features/subcriptions/presentation/controller/subscriptions_controller.dart';
 import '../services/api_service.dart';
 import '../services/cache_service.dart';
@@ -39,7 +40,10 @@ class DependencyInjection {
     Get.put<AuthController>(AuthController(), permanent: true);
 
     //---------------------Subscription----------------------------
-    Get.lazyPut<SubscriptionsController>(() => SubscriptionsController(), fenix: true);
+    // One cache for the whole app, so every screen shares the same API results.
+    Get.put<SubscriptionRepository>(SubscriptionRepository(), permanent: true);
+    Get.lazyPut<SubscriptionsController>(() => SubscriptionsController(),
+        fenix: true);
 
     // BottomNavBinding owns these session-scoped controllers and registers
     // them permanently. Registering lazy factories here first makes the
@@ -59,5 +63,9 @@ class DependencyInjection {
     Get.delete<PostController>(force: true);
     Get.delete<HistoryContainer>(force: true);
     Get.delete<ProfileController>(force: true);
+    Get.delete<SubscriptionsController>(force: true);
+    if (Get.isRegistered<SubscriptionRepository>()) {
+      Get.find<SubscriptionRepository>().clearUserData();
+    }
   }
 }

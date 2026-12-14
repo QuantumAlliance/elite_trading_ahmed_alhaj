@@ -1,47 +1,56 @@
 import 'package:elite_trading/core/routes/app_routes.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 import '../../../../core/exceptions/app_exceptions.dart';
-import '../../../authentication/auth_service.dart';
 import '../../../authentication/presentation/controller/auth_controller.dart';
 import '../../../bottom_nab_bar/presentation/controller/bottom_nav_controller.dart';
-import '../../../profile/controller/profile_controller.dart';
 import '../../data/model/plan_model.dart';
-import '../../../authentication/data/user_model.dart';
 import '../../data/model/subscription_models.dart';
+import '../../data/subscription_repository.dart';
 import '../../data/subscription_rules.dart';
-import '../../subscription_service.dart';
 import '../screen/payment_status_screen.dart';
 import '../screen/stripe_webview_screen.dart';
-import '../widget/premium_widgets.dart';
+import '../widget/plan_change_dialog.dart';
 
 /// Where the post-checkout confirmation stands.
-enum ActivationState { idle, verifying, success, delayed }
+enum ActivationState { idle, verifying, success, delayed, failed }
 
+/// Screen state for the whole subscription flow. All data comes from
+/// [SubscriptionRepository], which caches it and merges duplicate requests,
+/// so each screen just says what it needs when it opens:
+///
+/// | screen           | calls                                        |
+/// |------------------|----------------------------------------------|
+/// | Choose Plan      | plans, current                               |
+/// | Payment          | trial status + trial config (trial offer)    |
+/// | Stripe success   | verify/:sessionId (also refreshes current)   |
+/// | My Subscription  | plans, current, purchases                    |
+/// | Trial screens    | trial status + trial config                  |
 class SubscriptionsController extends GetxController {
   SubscriptionsController({
-    SubscriptionService? service,
-    AuthService? authService,
+    SubscriptionRepository? repository,
     DateTime Function()? clock,
+    Future<bool> Function(PlanAction, SubscriptionPlan, DateTime)? confirm,
     this.pollInterval = const Duration(seconds: 3),
     this.pollTimeout = const Duration(seconds: 90),
-  })  : _service = service ?? SubscriptionService(),
-        _authService = authService ?? AuthService(),
-        _now = clock ?? DateTime.now;
+  })  : _repo = repository ??
+            (Get.isRegistered<SubscriptionRepository>()
+                ? Get.find<SubscriptionRepository>()
+                : SubscriptionRepository()),
+        _now = clock ?? DateTime.now,
+        _confirm = confirm ?? confirmPlanChange;
 
-  // ─── Service ──────────────────────────────────────────────────────────────
-  final SubscriptionService _service;
-  final AuthService _authService;
+  final SubscriptionRepository _repo;
   final DateTime Function() _now;
+  final Future<bool> Function(PlanAction, SubscriptionPlan, DateTime) _confirm;
 
-  /// How often, and for how long, the server is asked whether the Stripe
-  /// webhook has activated the plan.
+  /// How often, and for how long, a paid checkout is checked after Stripe.
   final Duration pollInterval;
   final Duration pollTimeout;
 
   // ─── Step progress ────────────────────────────────────────────────────────
+
   final RxInt currentStep = 1.obs;
   final int totalSteps = 4;
 
@@ -50,71 +59,142 @@ class SubscriptionsController extends GetxController {
     Get.toNamed(AppRoutes.choosePlanScreen);
   }
 
-  // ─── Plans (loaded from API) ──────────────────────────────────────────────
+  // ─── Screen entry points ──────────────────────────────────────────────────
+
+  /// Choose Plan: plans and the user's current plan (for the switch rules).
+  Future<void> onChoosePlanOpened() async {
+    await Future.wait([_loadPlans(), _loadCurrent()]);
+    _ensureSelection();
+  }
+
+  /// My Subscription: current plan, history, and plans for its features.
+  Future<void> onMySubscriptionOpened() =>
+      Future.wait([_loadPlans(), _loadCurrent(), _loadPurchases()]);
+
+  /// Pull to refresh on My Subscription: always asks the server.
+  Future<void> refreshMySubscription() => Future.wait([
+        _loadPlans(),
+        _loadCurrent(force: true),
+        _loadPurchases(force: true),
+      ]);
+
+  /// Screens that show the free-trial offer.
+  Future<void> onTrialOfferOpened() => _loadTrial();
+
+  /// Retry button on the plan list.
+  Future<void> loadPlans() async {
+    await Future.wait([_loadPlans(force: true), _loadCurrent()]);
+    _ensureSelection();
+  }
+
+  // ─── Plans ────────────────────────────────────────────────────────────────
+
   final RxList<SubscriptionPlan> plans = <SubscriptionPlan>[].obs;
   final RxBool isPlansLoading = false.obs;
   final RxString plansError = ''.obs;
 
-  /// Selected plan from the API list
-  final Rx<SubscriptionPlan?> _selectedPlan = Rx<SubscriptionPlan?>(null);
   final RxString selectedPlanId = ''.obs;
+  SubscriptionPlan? get selectedPlan =>
+      plans.firstWhereOrNull((p) => p.id == selectedPlanId.value);
 
-  SubscriptionPlan? get selectedPlan => _selectedPlan.value;
+  void selectPlan(String id) => selectedPlanId.value = id;
 
-  // ─── Trial status ────────────────────────────────────────────────────────
-  final Rx<TrialStatusModel?> trialStatus = Rx<TrialStatusModel?>(null);
-  final Rx<TrialConfigModel?> trialConfig = Rx<TrialConfigModel?>(null);
-  final RxBool isTrialEligible = false.obs;
-  final RxString trialStatusError = ''.obs;
+  Future<void> _loadPlans({bool force = false}) async {
+    // Only show the loader when there is nothing to show yet.
+    if (plans.isEmpty) isPlansLoading.value = true;
+    plansError.value = '';
+    try {
+      plans.assignAll(await _repo.plans(force: force));
+    } on AppException catch (e) {
+      if (plans.isEmpty) plansError.value = e.message;
+    } catch (_) {
+      if (plans.isEmpty)
+        plansError.value = 'Failed to load plans. Please try again.';
+    } finally {
+      isPlansLoading.value = false;
+    }
+  }
 
-  // ─── Comparison table (derived from the subscription API) ────────────────
+  /// Keeps the user's pick; otherwise picks the first plan, in API order,
+  /// that can be bought on the selected cycle.
+  void _ensureSelection() {
+    final picked = selectedPlan;
+    if (picked != null &&
+        picked.offers(billingCycle.value) &&
+        !actionFor(picked).isBlocked) {
+      return;
+    }
+    final buyable = plans.firstWhereOrNull(
+        (p) => p.offers(billingCycle.value) && !actionFor(p).isBlocked);
+    final next = buyable ?? picked ?? plans.firstOrNull;
+    if (next != null) selectedPlanId.value = next.id;
+  }
 
-  /// Every row is built from the plan documents returned by
-  /// GET /api/v1/subscription, so the ticks always match the backend.
+  /// The plan the user is on, when it is in the plan list.
+  SubscriptionPlan? get activePlan {
+    final active = activeSubscription;
+    return active == null ? null : plans.firstWhereOrNull(active.matchesPlan);
+  }
+
+  // ─── Billing cycle (Monthly / Yearly tab) ────────────────────────────────
+
+  final Rx<BillingCycle> billingCycle = BillingCycle.monthly.obs;
+
+  bool get isYearly => billingCycle.value == BillingCycle.yearly;
+
+  /// Whether any plan can be bought on [cycle].
+  bool anyOffered(BillingCycle cycle) => plans.any((p) => p.offers(cycle));
+
+  /// Highest yearly saving across plans, for the "SAVE x%" tag.
+  int get bestYearlySavingsPercent => plans
+      .map((p) => p.offer(BillingCycle.yearly)?.savingsPercent ?? 0)
+      .fold(0, (a, b) => b > a ? b : a);
+
+  /// Why [plan] can't be bought on the selected cycle, or null when it can.
+  String? cycleUnavailableReason(SubscriptionPlan plan) =>
+      plan.offers(billingCycle.value)
+          ? null
+          : '${plan.name} is not available with ${billingCycle.value.api} '
+              'billing.';
+
+  void setBillingCycle(BillingCycle cycle) {
+    if (billingCycle.value == cycle) return;
+    billingCycle.value = cycle;
+    clearCoupon(); // a coupon's discount depends on the price
+    _ensureSelection();
+  }
+
+  /// Price of the selected plan on the selected cycle.
+  double get planPrice => selectedPlan?.priceFor(billingCycle.value) ?? 0;
+
+  // ─── Comparison table (built from the plan documents) ────────────────────
+
   List<PlanComparisonRow> get comparisonRows {
     final list = plans.toList();
     if (list.isEmpty) return const [];
-
     final rows = <PlanComparisonRow>[];
 
-    PlanComparisonRow flagRow(
-      String label,
-      bool Function(SubscriptionPlan plan) hasFlag,
-    ) =>
-        PlanComparisonRow(
-          label,
-          list.map((p) => PlanComparisonCell(included: hasFlag(p))).toList(),
-        );
-
-    void addFlagRow(
-      String label,
-      bool Function(SubscriptionPlan plan) hasFlag,
-    ) {
-      if (list.any(hasFlag)) rows.add(flagRow(label, hasFlag));
+    void addFlag(String label, bool Function(SubscriptionPlan p) has) {
+      if (!list.any(has)) return;
+      rows.add(PlanComparisonRow(
+        label,
+        list.map((p) => PlanComparisonCell(included: has(p))).toList(),
+      ));
     }
 
-    // Signal categories, in the order the API lists them.
-    for (final category in _distinctValues((p) => p.allowedCategories)) {
-      addFlagRow(
-        '$category signals',
-        (plan) => plan.allowedCategories
-            .any((c) => c.toLowerCase() == category.toLowerCase()),
-      );
-    }
+    bool hasValue(List<String> values, String v) =>
+        values.any((x) => x.toLowerCase() == v.toLowerCase());
 
-    // Signal types (Scalp / Swing / Long-term).
-    for (final type in _distinctValues((p) => p.signalTypes)) {
-      addFlagRow(
-        '$type signals',
-        (plan) =>
-            plan.signalTypes.any((t) => t.toLowerCase() == type.toLowerCase()),
-      );
+    for (final c in _distinct((p) => p.allowedCategories)) {
+      addFlag('$c signals', (p) => hasValue(p.allowedCategories, c));
     }
-
-    addFlagRow('Gold & metals', (plan) => plan.includesGoldSignals);
-    addFlagRow('Technical analysis', (plan) => plan.includesTechnicalAnalysis);
-    addFlagRow('Market sentiment', (plan) => plan.includesMarketSentiment);
-    addFlagRow('Economic calendar', (plan) => plan.includesEconomicCalendar);
+    for (final t in _distinct((p) => p.signalTypes)) {
+      addFlag('$t signals', (p) => hasValue(p.signalTypes, t));
+    }
+    addFlag('Gold & metals', (p) => p.includesGoldSignals);
+    addFlag('Technical analysis', (p) => p.includesTechnicalAnalysis);
+    addFlag('Market sentiment', (p) => p.includesMarketSentiment);
+    addFlag('Economic calendar', (p) => p.includesEconomicCalendar);
 
     rows.add(PlanComparisonRow(
       'Signals per day',
@@ -125,7 +205,6 @@ class SubscriptionsController extends GetxController {
               ))
           .toList(),
     ));
-
     rows.add(PlanComparisonRow(
       'Support',
       list
@@ -135,498 +214,200 @@ class SubscriptionsController extends GetxController {
               ))
           .toList(),
     ));
-
     return rows;
   }
 
-  /// Unique, order-preserving values collected across every plan.
-  List<String> _distinctValues(
-    List<String> Function(SubscriptionPlan plan) selector,
-  ) {
+  List<String> _distinct(List<String> Function(SubscriptionPlan p) of) {
     final seen = <String, String>{};
-    for (final plan in plans) {
-      for (final raw in selector(plan)) {
-        final value = raw.trim();
-        if (value.isEmpty) continue;
-        seen.putIfAbsent(value.toLowerCase(), () => _capitalize(value));
+    for (final p in plans) {
+      for (final raw in of(p)) {
+        final v = raw.trim();
+        if (v.isNotEmpty)
+          seen.putIfAbsent(v.toLowerCase(), () => _capitalize(v));
       }
     }
     return seen.values.toList();
   }
 
-  String _capitalize(String value) =>
-      value.isEmpty ? value : '${value[0].toUpperCase()}${value.substring(1)}';
-
-  // ─── Billing cycle (Monthly / Yearly tab) ────────────────────────────────
-
-  /// 'monthly' or 'yearly'.
-  final RxString billingCycle = 'monthly'.obs;
-
-  bool get isYearly => billingCycle.value == 'yearly';
-
-  /// True when at least one plan has a real yearly price from the API.
-  bool get anyYearlyAvailable => plans.any((p) => p.hasYearly);
-
-  /// Why yearly can't be bought for [plan], or null when it can.
-  String? yearlyUnavailableReason(SubscriptionPlan plan) {
-    if (!isYearly || plan.hasYearly) return null;
-    return plan.yearlyEnabled
-        ? 'Yearly billing for ${plan.name} is coming soon. '
-            'Choose Monthly for now.'
-        : '${plan.name} is only available monthly.';
-  }
-
-  void setBillingCycle(String cycle) {
-    if (billingCycle.value == cycle) return;
-    billingCycle.value = cycle;
-    // A coupon's discount depends on the price, so ask for it again.
-    clearCoupon();
-  }
-
-  void selectPlan(String id) {
-    selectedPlanId.value = id;
-    _selectedPlan.value = plans.firstWhereOrNull((p) => p.id == id);
-  }
-
-  @override
-  void onInit() {
-    super.onInit();
-    loadPlans();
-  }
-
-  // Calls already running. A second caller gets the same Future instead of
-  // firing the same requests again (e.g. onInit + a screen's initState).
-  Future<void>? _plansCall;
-  Future<void>? _mySubscriptionCall;
-  Future<void>? _trialCall;
-  Future<void>? _quietCall;
-
-  /// Fetches plans from /api/v1/subscription and trial status from
-  /// /api/v1/subscription/user/trial-status
-  Future<void> loadPlans() =>
-      _plansCall ??= _loadPlans().whenComplete(() => _plansCall = null);
-
-  Future<void> _loadPlans() async {
-    isPlansLoading.value = true;
-    plansError.value = '';
-    try {
-      final fetchedPlans = await _service.getPlans();
-      plans.value = fetchedPlans;
-
-      // Auto-select the first plan (or VIP if present)
-      if (fetchedPlans.isNotEmpty) {
-        final vip =
-            fetchedPlans.firstWhereOrNull((p) => p.name.toLowerCase() == 'vip');
-        final first = vip ?? fetchedPlans.first;
-        selectedPlanId.value = first.id;
-        _selectedPlan.value = first;
-      }
-    } on AppException catch (e) {
-      plansError.value = e.message;
-    } catch (_) {
-      plansError.value = 'Failed to load plans. Please try again.';
-    } finally {
-      isPlansLoading.value = false;
-    }
-
-    await Future.wait([refreshTrialStatus(), loadMySubscription()]);
-    _preferSelectableDefault();
-  }
-
-  /// My Subscription: full load the first time, then only the user's
-  /// subscription data (plans rarely change).
-  Future<void> refreshMySubscription() =>
-      plans.isEmpty ? loadPlans() : loadMySubscription();
-
-  /// Change Plan: shows the cached plans at once and refreshes plans, trial
-  /// status and the current subscription in the background, without a
-  /// loader and without changing the user's selection.
-  Future<void> refreshPlansQuietly() {
-    if (plans.isEmpty) return loadPlans();
-    if (_plansCall != null) return _plansCall!;
-    return _quietCall ??= Future.wait([
-      _fetchPlansQuietly(),
-      refreshTrialStatus(),
-      loadMySubscription(silent: true),
-    ]).whenComplete(() => _quietCall = null);
-  }
-
-  Future<void> _fetchPlansQuietly() async {
-    try {
-      final fresh = await _service.getPlans();
-      if (fresh.isEmpty) return;
-      final keep = selectedPlanId.value;
-      plans.assignAll(fresh);
-      final still = fresh.firstWhereOrNull((p) => p.id == keep);
-      if (still != null) {
-        _selectedPlan.value = still; // fresh price/features, same selection
-      } else {
-        selectPlan(fresh.first.id);
-      }
-    } catch (e) {
-      // Keep showing the plans we have.
-      debugPrint('quiet plan refresh failed: $e');
-    }
-  }
-
-  /// Pre-selects a plan the user can actually buy: their current plan is
-  /// skipped when it is blocked.
-  void _preferSelectableDefault() {
-    final plan = _selectedPlan.value;
-    if (plan == null || !actionFor(plan).isBlocked) return;
-    final other = plans.firstWhereOrNull((p) => !actionFor(p).isBlocked);
-    if (other != null) selectPlan(other.id);
-  }
+  String _capitalize(String v) =>
+      v.isEmpty ? v : '${v[0].toUpperCase()}${v.substring(1)}';
 
   // ─── Current subscription & history ───────────────────────────────────────
 
   final Rx<PurchaseModel?> currentPurchase = Rx<PurchaseModel?>(null);
   final RxList<PurchaseModel> purchases = <PurchaseModel>[].obs;
-  final Rx<UserModel?> _profile = Rx<UserModel?>(null);
   final RxBool isSubscriptionLoading = false.obs;
   final RxString subscriptionError = ''.obs;
 
-  /// Plan details for the current subscription when it is not in [plans]
-  /// (e.g. the plan was deactivated after purchase).
-  final Rx<SubscriptionPlan?> currentPlanDetails = Rx<SubscriptionPlan?>(null);
-
-  UserModel? get _user {
-    if (Get.isRegistered<AuthController>()) {
-      final u = Get.find<AuthController>().currentUser.value;
-      if (u != null) return u;
-    }
-    return _profile.value;
-  }
-
-  /// Name printed on the membership card.
-  String get memberName => _user?.displayName ?? 'Member';
-
-  /// What the user has right now: a live paid purchase, or trial/promo access
-  /// from their profile.
-  ActiveSubscription? get activeSubscription => ActiveSubscription.resolve(
-        current: currentPurchase.value,
-        user: _user,
-        plans: plans.toList(),
-        now: _now(),
-      );
-
-  /// The most recent checkout that was started but never paid.
-  PurchaseModel? get abandonedCheckout {
-    final latest = purchases.isEmpty ? null : purchases.first;
-    return latest != null && latest.isPending ? latest : null;
-  }
-
-  PlanAction actionFor(SubscriptionPlan plan) => SubscriptionRules.actionFor(
-        plan,
-        activeSubscription,
-        now: _now(),
-        cycle: billingCycle.value,
-      );
-
-  /// Loads GET /user/current, GET /user/purchases and the profile together.
-  /// Failures in one source don't hide the others.
-  Future<void> loadMySubscription({bool silent = false}) =>
-      _mySubscriptionCall ??= _loadMySubscription(silent: silent)
-          .whenComplete(() => _mySubscriptionCall = null);
-
-  Future<void> _loadMySubscription({required bool silent}) async {
-    if (!silent) isSubscriptionLoading.value = true;
-    subscriptionError.value = '';
+  Future<void> _loadCurrent({bool force = false}) async {
+    if (currentPurchase.value == null) isSubscriptionLoading.value = true;
     try {
-      final results = await Future.wait<Object?>([
-        _service.getCurrentSubscription().catchError((Object e) {
-          debugPrint('getCurrentSubscription failed: $e');
-          return null;
-        }),
-        _service
-            .getUserPurchases()
-            .then<Object?>((v) => v)
-            .catchError((Object e) {
-          debugPrint('getUserPurchases failed: $e');
-          subscriptionError.value = e is AppException
-              ? e.message
-              : 'Could not load your purchase history.';
-          return null;
-        }),
-        _authService.myProfile().then<Object?>((v) => v).catchError((Object e) {
-          debugPrint('myProfile failed: $e');
-          return null;
-        }),
-      ]);
-
-      currentPurchase.value = results[0] as PurchaseModel?;
-      final history = results[1] as List<PurchaseModel>?;
-      if (history != null) {
-        history.sort((a, b) => (b.updatedAt ?? b.startDate)
-            .compareTo(a.updatedAt ?? a.startDate));
-        purchases.assignAll(history);
-      }
-      final user = results[2] as UserModel?;
-      if (user != null) {
-        _profile.value = user;
-        if (Get.isRegistered<AuthController>()) {
-          Get.find<AuthController>().currentUser.value = user;
-        }
-      }
-      await _loadCurrentPlanDetails();
+      currentPurchase.value = await _repo.current(force: force);
+    } catch (e) {
+      debugPrint('Loading the current subscription failed: $e');
     } finally {
       isSubscriptionLoading.value = false;
     }
   }
 
-  /// GET /subscription/:id for the active plan when the list doesn't have it.
-  Future<void> _loadCurrentPlanDetails() async {
-    final active = activeSubscription;
-    final id = active?.planId ?? currentPurchase.value?.subscriptionId;
-    if (id == null || id.isEmpty) {
-      currentPlanDetails.value = null;
-      return;
-    }
-    final known = plans.firstWhereOrNull((p) => p.id == id);
-    if (known != null) {
-      currentPlanDetails.value = known;
-      return;
-    }
+  Future<void> _loadPurchases({bool force = false}) async {
+    subscriptionError.value = '';
     try {
-      currentPlanDetails.value = await _service.getPlanById(id);
-    } catch (e) {
-      debugPrint('getPlanById failed: $e');
+      purchases.assignAll(await _repo.purchases(force: force));
+    } on AppException catch (e) {
+      subscriptionError.value = e.message;
+    } catch (_) {
+      subscriptionError.value = 'Could not load your purchase history.';
     }
   }
 
-  /// Opens the plan list from My Subscription, with [planId] pre-selected.
+  /// What the user has right now (paid, trial or promo), or null.
+  ActiveSubscription? get activeSubscription =>
+      ActiveSubscription.resolve(currentPurchase.value, _now());
+
+  /// Name printed on the membership card.
+  String get memberName {
+    if (Get.isRegistered<AuthController>()) {
+      final name = Get.find<AuthController>().currentUser.value?.displayName;
+      if (name != null && name.trim().isNotEmpty) return name;
+    }
+    return 'Member';
+  }
+
+  /// The latest checkout that was started but never paid.
+  PurchaseModel? get abandonedCheckout {
+    final latest = purchases.firstOrNull;
+    return latest != null && latest.isPending ? latest : null;
+  }
+
+  PlanAction actionFor(SubscriptionPlan plan) => SubscriptionRules.actionFor(
+        plan,
+        billingCycle.value,
+        activeSubscription,
+        now: _now(),
+      );
+
+  /// Opens the plan list from My Subscription with [planId] pre-selected and
+  /// the tab on the cycle the user pays now.
   void openPlanList({String? planId}) {
     currentStep.value = 2;
+    final active = activeSubscription;
+    if (active != null && active.isPaid) {
+      billingCycle.value = active.billingCycle;
+    }
     if (planId != null) selectPlan(planId);
     Get.toNamed(AppRoutes.choosePlanScreen);
   }
 
+  // ─── Plan list → payment step ─────────────────────────────────────────────
+
   Future<void> onContinuePressed() async {
-    final plan = _selectedPlan.value;
-    if (plan == null) {
-      _showError('Please select a plan to continue.');
-      return;
-    }
-    final yearlyBlock = yearlyUnavailableReason(plan);
-    if (yearlyBlock != null) {
-      _showError(yearlyBlock);
-      return;
-    }
+    final plan = selectedPlan;
+    if (plan == null) return _showError('Please select a plan to continue.');
+    final reason = cycleUnavailableReason(plan);
+    if (reason != null) return _showError(reason);
+
     final action = actionFor(plan);
     if (action.isBlocked) {
-      _showError(SubscriptionRules.blockedReason(action.active!, _now()));
+      return _showError(SubscriptionRules.blockedReason(action.active!));
+    }
+    if (action.needsConfirmation && !await _confirm(action, plan, _now())) {
       return;
     }
-    if (action.needsConfirmation) {
-      final ok = await _confirmAction(action, plan);
-      if (ok != true) return;
-    }
-    _openCheckout();
-  }
-
-  Future<bool?> _confirmAction(PlanAction action, SubscriptionPlan plan) {
-    final title = action.buttonLabel(plan.name);
-    return Get.dialog<bool>(
-      Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 24),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(22, 26, 22, 20),
-          decoration: BoxDecoration(
-            color: const Color(0xFF17112E),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: Premium.gold.withValues(alpha: 0.35)),
-            boxShadow: [
-              BoxShadow(
-                color: Premium.purple.withValues(alpha: 0.3),
-                blurRadius: 40,
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: Premium.goldGradient,
-                ),
-                child: Icon(
-                  action.isSwitch
-                      ? Icons.swap_horiz_rounded
-                      : Icons.workspace_premium_outlined,
-                  color: const Color(0xFF2A1A00),
-                  size: 28,
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: GoogleFonts.poppins(
-                  fontSize: 19,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.white,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                SubscriptionRules.confirmationMessage(action, plan, _now()),
-                textAlign: TextAlign.center,
-                style: GoogleFonts.poppins(
-                  fontSize: 13,
-                  color: Colors.white70,
-                  height: 1.55,
-                ),
-              ),
-              const SizedBox(height: 22),
-              PremiumButton(
-                text: 'Continue',
-                gold: true,
-                icon: Icons.arrow_forward_rounded,
-                onTap: () => Get.back(result: true),
-              ),
-              const SizedBox(height: 10),
-              PremiumButton(
-                text: 'Keep current plan',
-                primary: false,
-                onTap: () => Get.back(result: false),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-
-  void _openCheckout() {
     clearCoupon();
     currentStep.value = 3;
-    // Trial eligibility decides which buttons the payment step shows, so make
-    // sure it reflects the server before the screen is built.
-    refreshTrialStatus();
     Get.toNamed(AppRoutes.addPrementScreen);
   }
 
-  // ─── Trial eligibility ────────────────────────────────────────────────────
+  // ─── Free trial ───────────────────────────────────────────────────────────
 
+  final Rx<TrialStatusModel?> trialStatus = Rx<TrialStatusModel?>(null);
+  final Rx<TrialConfigModel?> trialConfig = Rx<TrialConfigModel?>(null);
+  final RxBool isTrialEligible = false.obs;
   final RxBool isTrialStatusLoading = false.obs;
+  final RxString trialStatusError = ''.obs;
 
-  /// Reason the trial button is unavailable, straight from the backend
-  /// eligibility check (already used trial, active paid plan, trial disabled).
+  Future<void> _loadTrial({bool force = false}) async {
+    if (trialStatus.value == null) isTrialStatusLoading.value = true;
+    trialStatusError.value = '';
+    await Future.wait([
+      _repo.trialStatus(force: force).then((s) {
+        trialStatus.value = s;
+        isTrialEligible.value = s.canStartFreeTrial;
+      }).catchError((Object e) {
+        // Never offer a trial the server hasn't confirmed.
+        isTrialEligible.value = false;
+        trialStatusError.value = e is AppException
+            ? e.message
+            : 'Unable to verify free-trial eligibility.';
+      }),
+      _repo
+          .trialConfig()
+          .then((c) => trialConfig.value = c)
+          .catchError((Object e) {
+        debugPrint('Loading the trial config failed: $e');
+        return trialConfig.value ?? const TrialConfigModel();
+      }),
+    ]);
+    isTrialStatusLoading.value = false;
+  }
+
   String get trialUnavailableReason => trialStatusError.value.isNotEmpty
       ? trialStatusError.value
       : trialStatus.value?.reason ??
           'Free trial is not available for this account.';
 
-  Future<void> refreshTrialStatus() =>
-      _trialCall ??= _refreshTrialStatus().whenComplete(() => _trialCall = null);
-
-  Future<void> _refreshTrialStatus() async {
-    isTrialStatusLoading.value = true;
-    trialStatusError.value = '';
-    try {
-      final status = await _service.getTrialStatus();
-      trialStatus.value = status;
-      isTrialEligible.value = status.canStartFreeTrial;
-      final config = await _loadTrialConfigOrNull();
-      if (config != null) trialConfig.value = config;
-    } on AppException catch (e, s) {
-      debugPrint('refreshTrialStatus failed: $e\n$s');
-      trialStatusError.value = e.message;
-      isTrialEligible.value = false; // never offer a trial we couldn't confirm
-    } catch (e, s) {
-      debugPrint('refreshTrialStatus failed: $e\n$s');
-      trialStatusError.value = 'Unable to verify free-trial eligibility.';
-      isTrialEligible.value = false;
-    } finally {
-      isTrialStatusLoading.value = false;
-    }
-  }
-
-  Future<TrialConfigModel?> _loadTrialConfigOrNull() async {
-    try {
-      return await _service.getTrialConfig();
-    } catch (e, s) {
-      debugPrint('getTrialConfig failed: $e\n$s');
-      return null;
-    }
-  }
-
-  // ─── Welcome offer (promo vs standard trial) ──────────────────────────────
-  //
-  // Backend rule (backend/src/utils/welcomeTrial.ts): a verified user whose
-  // verificationOrder is within promoLimit gets promoDuration; everyone after
-  // the promo window gets trialDuration. Both durations and the limit are
-  // admin-editable through trial-config, so every label below comes from the
-  // API — never from a value baked into the app.
-
-  /// True when this account falls inside the promo window.
+  /// Whether this account gets the launch promo rather than the normal trial.
   bool get isPromoTrial {
     final status = trialStatus.value;
-    if (status != null && status.accessType != null) {
-      return status.isPromoEligible;
-    }
-    // Older backends don't return the offer fields, so fall back to whether
-    // promo seats are still open.
+    if (status?.accessType != null) return status!.isPromoEligible;
     return trialConfig.value?.isPromoStillOpen ?? false;
   }
 
-  /// How many verified members the promo window covers, or 0 when unknown.
   int get promoLimit {
-    final status = trialStatus.value;
-    if (status != null && status.promoLimit > 0) return status.promoLimit;
-    return trialConfig.value?.promoLimit ?? 0;
+    final fromStatus = trialStatus.value?.promoLimit ?? 0;
+    return fromStatus > 0 ? fromStatus : trialConfig.value?.promoLimit ?? 0;
   }
 
-  /// Free days this account gets, or 0 while the config is unknown.
+  /// Free days for this account, or 0 while unknown.
   int get trialDays {
-    final status = trialStatus.value;
-    if (status != null && status.trialDays > 0) return status.trialDays;
-
+    final fromStatus = trialStatus.value?.trialDays ?? 0;
+    if (fromStatus > 0) return fromStatus;
     final config = trialConfig.value;
     if (config == null) return 0;
     if (isPromoTrial) return config.promoDays;
     return config.trialOn ? config.trialDays : 0;
   }
 
-  /// The admin-authored label for the offer exactly as configured, e.g.
-  /// '1 Month (30 Days)' or '3 Days'. Empty while it is still unknown.
+  /// The admin's label for the offer, e.g. '1 Month (30 Days)'; empty while
+  /// unknown.
   String get trialDurationLabel {
-    final serverLabel = trialStatus.value?.trialDurationLabel?.trim();
-    if (serverLabel != null && serverLabel.isNotEmpty) return serverLabel;
-
+    final fromStatus = trialStatus.value?.trialDurationLabel?.trim() ?? '';
+    if (fromStatus.isNotEmpty) return fromStatus;
     final config = trialConfig.value;
     if (config == null) return '';
     if (isPromoTrial) return config.promoDuration;
     return config.trialOn ? config.trialDuration : '';
   }
 
-  /// Same label without any parenthetical, so headlines stay short:
   /// '1 Month (30 Days)' → '1 Month'.
   String get trialDurationShortLabel {
     final label = trialDurationLabel;
-    final trimmed = label.replaceAll(RegExp(r'\s*\([^)]*\)'), '').trim();
-    return trimmed.isEmpty ? label : trimmed;
+    final short = label.replaceAll(RegExp(r'\s*\([^)]*\)'), '').trim();
+    return short.isEmpty ? label : short;
   }
 
-  /// Compact headline form, e.g. '1 Month Free' or '3 Days Free'.
   String get trialHeadlineLabel {
     final label = trialDurationShortLabel;
     return label.isEmpty ? 'Free Trial' : '$label Free';
   }
 
-  /// Short form used in tight summary rows, e.g. '3 Days free'.
   String get trialShortLabel {
     if (!isTrialEligible.value) return 'Not available';
     final label = trialDurationShortLabel;
     return label.isEmpty ? 'Available' : '$label free';
   }
 
-  /// Explains which offer applies and why.
   String get trialOfferHeadline {
     if (!isTrialEligible.value) return 'Free trial unavailable';
     final label = trialDurationShortLabel;
@@ -638,47 +419,48 @@ class SubscriptionsController extends GetxController {
 
   String get trialOfferDetail {
     if (!isTrialEligible.value) return trialUnavailableReason;
-
     final label = trialDurationShortLabel;
-    final buffer = StringBuffer(
-      label.isEmpty
-          ? 'No payment is taken today — billing starts when your free trial ends.'
-          : 'You get $label free. No payment is taken today — billing starts '
-              'when the trial ends.',
-    );
-
+    final text = StringBuffer(label.isEmpty
+        ? 'No payment is taken today — billing starts when your free trial ends.'
+        : 'You get $label free. No payment is taken today — billing starts '
+            'when the trial ends.');
     final config = trialConfig.value;
     if (config != null && config.promoLimit > 0) {
       if (isPromoTrial) {
-        final seatsLeft = config.promoSeatsLeft;
-        buffer.write(
-          seatsLeft > 0
-              ? ' You are one of the first ${config.promoLimit} verified members'
-                  ' ($seatsLeft ${seatsLeft == 1 ? 'spot' : 'spots'} left).'
-              : ' You are one of the first ${config.promoLimit} verified members.',
-        );
+        final left = config.promoSeatsLeft;
+        text.write(left > 0
+            ? ' You are one of the first ${config.promoLimit} verified members'
+                ' ($left ${left == 1 ? 'spot' : 'spots'} left).'
+            : ' You are one of the first ${config.promoLimit} verified members.');
       } else if (config.promoOn && config.promoDuration.isNotEmpty) {
-        buffer.write(
-          ' The ${config.promoDuration} launch offer for the first'
-          ' ${config.promoLimit} members is now closed.',
-        );
+        text.write(' The ${config.promoDuration} launch offer for the first'
+            ' ${config.promoLimit} members is now closed.');
       }
     }
-
-    return buffer.toString();
+    return text.toString();
   }
 
-  // ─── Payment / Coupon ─────────────────────────────────────────────────────
+  /// Date the trial ends, when known.
+  String get firstChargeDate {
+    final end = trialStatus.value?.trialEndDate;
+    if (end != null) return SubscriptionRules.formatDate(end);
+    return trialDays > 0
+        ? SubscriptionRules.formatDate(_now().add(Duration(days: trialDays)))
+        : '';
+  }
+
+  // ─── Coupon ───────────────────────────────────────────────────────────────
 
   final TextEditingController couponController = TextEditingController();
   final Rx<CouponModel?> appliedCoupon = Rx<CouponModel?>(null);
   final RxBool isCouponLoading = false.obs;
   final RxString couponError = ''.obs;
 
-  double get couponDiscount {
-    final coupon = appliedCoupon.value;
-    return coupon == null ? 0.0 : coupon.discountAmount(planPrice);
-  }
+  double get couponDiscount =>
+      appliedCoupon.value?.discountAmount(planPrice) ?? 0;
+
+  double get dueToday =>
+      appliedCoupon.value?.discountedPrice(planPrice) ?? planPrice;
 
   void clearCoupon() {
     couponController.clear();
@@ -686,12 +468,9 @@ class SubscriptionsController extends GetxController {
     couponError.value = '';
   }
 
-  /// Validates the code through POST /api/v1/coupon/validate and mirrors the
-  /// backend's plan-applicability rule so the discount shown here matches what
-  /// initiateSubscriptionPurchase will charge.
   Future<void> applyCoupon() async {
     final code = couponController.text.trim().toUpperCase();
-    final plan = _selectedPlan.value;
+    final plan = selectedPlan;
     if (code.isEmpty) {
       couponError.value = 'Please enter a coupon code.';
       return;
@@ -700,30 +479,23 @@ class SubscriptionsController extends GetxController {
       couponError.value = 'Please select a plan first.';
       return;
     }
-
     isCouponLoading.value = true;
     couponError.value = '';
     try {
-      final coupon = await _service.validateCoupon(code);
-
-      final price = plan.priceFor(billingCycle.value);
+      final coupon = await _repo.validateCoupon(code);
       if (!coupon.appliesToPlan(plan.name)) {
         appliedCoupon.value = null;
         couponError.value =
             'This coupon is not applicable to the ${plan.name} plan.';
         return;
       }
-
       appliedCoupon.value = coupon;
-      _showSuccess(
-        'Coupon applied — ${coupon.discountLabel} '
-        '(-\$${coupon.discountAmount(price).toStringAsFixed(2)})',
-      );
+      _showSuccess('Coupon applied — ${coupon.discountLabel} '
+          '(-\$${coupon.discountAmount(planPrice).toStringAsFixed(2)})');
     } on AppException catch (e) {
       appliedCoupon.value = null;
       couponError.value = e.message;
-    } catch (e, s) {
-      debugPrint('applyCoupon failed: $e\n$s');
+    } catch (_) {
       appliedCoupon.value = null;
       couponError.value = 'Invalid coupon code.';
     } finally {
@@ -731,127 +503,82 @@ class SubscriptionsController extends GetxController {
     }
   }
 
-  /// Price of the selected plan for the selected billing cycle.
-  double get planPrice =>
-      _selectedPlan.value?.priceFor(billingCycle.value) ?? 0.0;
-
-  double get dueToday {
-    final coupon = appliedCoupon.value;
-    return coupon == null ? planPrice : coupon.discountedPrice(planPrice);
-  }
-
-  // ─── Confirm Trial / Purchase ─────────────────────────────────────────────
+  // ─── Purchase ─────────────────────────────────────────────────────────────
 
   final RxBool isPurchaseLoading = false.obs;
 
-  /// First charge date, projected from the configured trial length. Empty when
-  /// the trial length isn't known yet, so screens can omit the date rather than
-  /// show a guessed one.
-  String get firstChargeDate {
-    final ts = trialStatus.value;
-    if (ts != null && ts.trialEndDate != null) {
-      return SubscriptionRules.formatDate(ts.trialEndDate!);
-    }
-    final days = trialDays;
-    if (days <= 0) return '';
-    return SubscriptionRules.formatDate(_now().add(Duration(days: days)));
-  }
-
-  /// Starts the free trial through POST /subscription/purchase/initiate with
-  /// isFreeTrial: true — the backend activates it without any payment.
   Future<void> onStartFreeTrialPressed() async {
-    if (_selectedPlan.value == null) {
-      _showError('No plan selected.');
-      return;
-    }
-    if (!isTrialEligible.value) {
-      _showError(trialUnavailableReason);
-      return;
-    }
+    if (selectedPlan == null) return _showError('No plan selected.');
+    if (!isTrialEligible.value) return _showError(trialUnavailableReason);
     await _purchase(isFreeTrial: true);
   }
 
-  /// Called from AddPrementScreen "Continue" button for paid plans.
   Future<void> onPaidPurchasePressed() async {
-    final plan = _selectedPlan.value;
-    if (plan == null) {
-      _showError('No plan selected.');
-      return;
-    }
-    // Re-check: the plan may have changed since the plan list was shown.
-    final yearlyBlock = yearlyUnavailableReason(plan);
-    if (yearlyBlock != null) {
-      _showError(yearlyBlock);
-      return;
-    }
+    final plan = selectedPlan;
+    if (plan == null) return _showError('No plan selected.');
+    final reason = cycleUnavailableReason(plan);
+    if (reason != null) return _showError(reason);
     final action = actionFor(plan);
     if (action.isBlocked) {
-      _showError(SubscriptionRules.blockedReason(action.active!, _now()));
-      return;
+      return _showError(SubscriptionRules.blockedReason(action.active!));
     }
     await _purchase(isFreeTrial: false);
   }
 
   Future<void> _purchase({required bool isFreeTrial}) async {
     if (isPurchaseLoading.value) return; // no double taps
-    final plan = _selectedPlan.value!;
+    final plan = selectedPlan!;
+    // A trial is always the monthly plan.
+    final cycle = isFreeTrial ? BillingCycle.monthly : billingCycle.value;
     isPurchaseLoading.value = true;
     try {
-      final initiatedAt = _now();
-      final wasOnPlan = activeSubscription?.matchesPlan(plan) == true &&
-          activeSubscription?.isPaid == true;
-      final result = await _service.initiatePurchase(
-        subscriptionId: plan.id,
+      final startedAt = _now();
+      final result = await _repo.initiatePurchase(
+        planId: plan.id,
+        cycle: cycle,
         isFreeTrial: isFreeTrial,
         couponCode: isFreeTrial ? null : appliedCoupon.value?.code,
-        billingCycle: isFreeTrial ? 'monthly' : billingCycle.value,
       );
 
       if (result.paymentRequired) {
-        if (result.checkoutUrl == null ||
-            result.checkoutUrl!.isEmpty ||
-            result.purchase.id.isEmpty) {
+        final url = result.checkoutUrl;
+        if (url == null || url.isEmpty) {
           throw ServerException(
-            'The payment service returned an incomplete checkout response.',
-            null,
-          );
+              'The payment service did not return a checkout page.', null);
         }
-        // ── Paid plan → open Stripe checkout in-app ──────────────────────
         isPurchaseLoading.value = false;
         Get.to(
           () => StripeWebViewScreen(
-            checkoutUrl: result.checkoutUrl!,
+            checkoutUrl: url,
             onSuccess: (sessionId) => _startActivationCheck(
               plan: plan,
-              result: result,
-              initiatedAt: initiatedAt,
-              wasAlreadyOnPlan: wasOnPlan,
-              sessionId: (sessionId is String && sessionId.isNotEmpty)
+              cycle: cycle,
+              amount: result.finalAmount,
+              startedAt: startedAt,
+              sessionId: (sessionId != null && sessionId.isNotEmpty)
                   ? sessionId
                   : result.sessionId,
             ),
-            // The checkout screen pops itself; step back to the plan list so
-            // another plan can be picked.
             onCancel: _returnToPlanList,
           ),
           transition: Transition.upToDown,
         );
-      } else {
-        if (!result.purchase.isActive ||
-            result.purchase.paymentStatus != 'completed') {
-          throw ServerException(
-            'The server did not confirm subscription activation.',
-            null,
-          );
-        }
-        // ── Free trial or 100% coupon → already activated ────────────────
-        _showActivated(
-          plan: plan,
-          purchase: result.purchase,
-          isTrial: isFreeTrial,
-          trialDays: result.trialDays ?? trialDays,
-        );
+        return;
       }
+
+      // Free trial or 100% coupon: the server answers with it active.
+      final purchase = result.purchase;
+      if (purchase == null || !purchase.grantsAccessAt(_now())) {
+        throw ServerException(
+            'The server did not confirm the activation.', null);
+      }
+      currentPurchase.value = purchase;
+      _showActivated(
+        plan: plan,
+        purchase: purchase,
+        isTrial: isFreeTrial,
+        trialDays: result.trialDays ?? trialDays,
+      );
     } on AppException catch (e) {
       _showError(e.message);
     } catch (_) {
@@ -861,138 +588,108 @@ class SubscriptionsController extends GetxController {
     }
   }
 
-  // ─── Post-checkout activation ─────────────────────────────────────────────
-  //
-  // Stripe redirects to the success URL as soon as the card is charged, but
-  // the plan is only activated when Stripe's webhook reaches the backend.
-  // The status screen polls until the server confirms it. Nothing is granted
-  // locally.
+  // ─── After Stripe: confirm the payment ────────────────────────────────────
 
   final Rx<ActivationState> activationState = ActivationState.idle.obs;
   final Rx<SubscriptionPlan?> activationPlan = Rx<SubscriptionPlan?>(null);
   final Rx<PurchaseModel?> activatedPurchase = Rx<PurchaseModel?>(null);
+  final Rx<BillingCycle> activationCycle = BillingCycle.monthly.obs;
   final RxBool activationIsTrial = false.obs;
   final RxInt activationTrialDays = 0.obs;
   final RxDouble activationAmount = 0.0.obs;
   final RxInt activationElapsed = 0.obs;
 
-  DateTime? _activationInitiatedAt;
-  String? _activationSessionId;
-  bool _activationWasOnPlan = false;
-  int _activationRun = 0;
+  String? _sessionId;
+  DateTime? _startedAt;
+  int _run = 0;
 
   void _startActivationCheck({
     required SubscriptionPlan plan,
-    required PurchaseResult result,
-    required DateTime initiatedAt,
-    required bool wasAlreadyOnPlan,
+    required BillingCycle cycle,
+    required double amount,
+    required DateTime startedAt,
     String? sessionId,
   }) {
     prepareActivation(
       plan: plan,
-      initiatedAt: initiatedAt,
-      wasAlreadyOnPlan: wasAlreadyOnPlan,
+      cycle: cycle,
+      amount: amount,
+      startedAt: startedAt,
       sessionId: sessionId,
-      amount:
-          result.finalAmount > 0 ? result.finalAmount : result.purchase.amount,
     );
     currentStep.value = 4;
     Get.off(() => const PaymentStatusScreen(), transition: Transition.fadeIn);
     pollActivation();
   }
 
-  /// Sets up the state [pollActivation] checks against.
   @visibleForTesting
   void prepareActivation({
     required SubscriptionPlan plan,
-    required DateTime initiatedAt,
-    required bool wasAlreadyOnPlan,
+    required BillingCycle cycle,
     required double amount,
+    required DateTime startedAt,
     String? sessionId,
   }) {
-    _activationSessionId = sessionId;
+    _sessionId = sessionId;
+    _startedAt = startedAt;
     activationPlan.value = plan;
+    activationCycle.value = cycle;
     activatedPurchase.value = null;
     activationIsTrial.value = false;
     activationAmount.value = amount;
-    _activationInitiatedAt = initiatedAt;
-    _activationWasOnPlan = wasAlreadyOnPlan;
   }
 
-  /// Polls until the webhook has activated the plan or [pollTimeout] passes.
-  /// Also used by the "Check again" button.
+  /// Checks the checkout until it is confirmed, has failed, or [pollTimeout]
+  /// passes. Also used by the "Check again" button.
   Future<void> pollActivation() async {
     final plan = activationPlan.value;
-    final initiatedAt = _activationInitiatedAt;
-    if (plan == null || initiatedAt == null) return;
-
-    final run = ++_activationRun;
+    if (plan == null) return;
+    final run = ++_run;
     activationState.value = ActivationState.verifying;
     activationElapsed.value = 0;
-    final started = _now();
+    final watch = Stopwatch()..start(); // real time, whatever the clock says
 
-    while (run == _activationRun) {
-      if (await _isActivated(plan, initiatedAt)) {
-        if (run != _activationRun) return;
-        activationState.value = ActivationState.success;
-        _afterActivation();
+    while (run == _run) {
+      final outcome = await _checkOnce(plan);
+      if (run != _run) return;
+      if (outcome != null) {
+        activationState.value =
+            outcome ? ActivationState.success : ActivationState.failed;
         return;
       }
-      final elapsed = _now().difference(started);
+      final elapsed = watch.elapsed;
       activationElapsed.value = elapsed.inSeconds;
       if (elapsed >= pollTimeout) break;
       await Future.delayed(pollInterval);
     }
-    if (run == _activationRun) {
-      activationState.value = ActivationState.delayed;
-    }
+    if (run == _run) activationState.value = ActivationState.delayed;
   }
 
-  Future<bool> _isActivated(SubscriptionPlan plan, DateTime initiatedAt) async {
-    // 1. Ask the backend to check this exact Stripe session. It activates the
-    //    plan straight away when paid, without waiting for the webhook.
-    final sessionId = _activationSessionId;
-    if (sessionId != null && sessionId.isNotEmpty) {
-      try {
-        final v = await _service.verifyCheckout(sessionId);
+  /// true = active, false = the checkout failed or expired, null = not yet.
+  Future<bool?> _checkOnce(SubscriptionPlan plan) async {
+    try {
+      final sessionId = _sessionId;
+      if (sessionId != null && sessionId.isNotEmpty) {
+        final v = await _repo.verifyCheckout(sessionId);
         if (v.isCompleted) {
-          final sub = v.subscription;
-          if (sub != null) {
-            activatedPurchase.value = sub;
-            currentPurchase.value = sub;
-          }
+          activatedPurchase.value = v.subscription;
+          if (v.subscription != null) currentPurchase.value = v.subscription;
           return true;
         }
-      } catch (e, s) {
-        debugPrint('verifyCheckout failed: $e\n$s');
+        return v.isDead ? false : null;
       }
-    }
-
-    // 2. Fall back to the current subscription and the profile.
-    try {
-      final current = await _service.getCurrentSubscription();
+      // No session id: watch the current plan instead.
+      final current = await _repo.current(force: true);
+      currentPurchase.value = current;
       if (SubscriptionRules.isActivatedBy(current,
-          planId: plan.id, initiatedAt: initiatedAt, now: _now())) {
+          planId: plan.id, initiatedAt: _startedAt ?? _now(), now: _now())) {
         activatedPurchase.value = current;
-        currentPurchase.value = current;
         return true;
       }
-      // When renewing, the profile already said "active" on this plan
-      // before paying, so it can't prove anything.
-      if (_activationWasOnPlan) return false;
-      final profile = await _authService.myProfile();
-      _profile.value = profile;
-      if (SubscriptionRules.isProfileActivated(profile,
-          planName: plan.name, now: _now())) {
-        if (Get.isRegistered<AuthController>()) {
-          Get.find<AuthController>().currentUser.value = profile;
-        }
-        return true;
-      }
-    } catch (e, s) {
-      debugPrint('Subscription activation check failed: $e\n$s');
+    } catch (e) {
+      debugPrint('Payment check failed: $e');
     }
-    return false;
+    return null;
   }
 
   /// Free trial and 100%-coupon purchases come back already active.
@@ -1002,8 +699,9 @@ class SubscriptionsController extends GetxController {
     required bool isTrial,
     required int trialDays,
   }) {
-    _activationRun++;
+    _run++;
     activationPlan.value = plan;
+    activationCycle.value = purchase.billingCycle;
     activatedPurchase.value = purchase;
     activationIsTrial.value = isTrial;
     activationTrialDays.value = trialDays;
@@ -1011,27 +709,18 @@ class SubscriptionsController extends GetxController {
     activationState.value = ActivationState.success;
     currentStep.value = 4;
     Get.to(() => const PaymentStatusScreen(), transition: Transition.fadeIn);
-    _afterActivation();
   }
 
-  /// Refreshes everything that depends on the plan once it is live.
-  void _afterActivation() {
-    loadMySubscription();
-    refreshTrialStatus();
-    if (Get.isRegistered<ProfileController>()) {
-      Get.find<ProfileController>().loadProfile(silent: true);
-    }
-  }
-
-  /// Leaves the status screen. While still verifying this stops the polling;
-  /// the plan still activates on the server when the webhook arrives.
+  /// Leaves the status screen. While still checking this stops the polling;
+  /// the plan still activates on the server when Stripe confirms it.
   void finishActivation({bool openMySubscription = false}) {
-    _activationRun++;
+    _run++;
     final success = activationState.value == ActivationState.success;
     activationState.value = ActivationState.idle;
     _goHome(
       message: success ? _activationMessage() : null,
       thenOpen: openMySubscription ? AppRoutes.mySubscriptionScreen : null,
+      planChanged: success,
     );
   }
 
@@ -1044,93 +733,67 @@ class SubscriptionsController extends GetxController {
         : 'Free trial of $name activated!';
   }
 
-  /// Sends the user back to the plan list after an abandoned checkout.
-  ///
-  /// The predicate also stops at the first route, so this can never empty the
-  /// stack if the plan screen isn't below us.
+  /// Back to the plan list after a checkout was left.
   void _returnToPlanList() {
     currentStep.value = 2;
+    _repo.checkoutAbandoned();
     Get.until((route) =>
         route.settings.name == AppRoutes.choosePlanScreen || route.isFirst);
     _showInfo('Checkout cancelled', 'You have not been charged.');
-    // The backend overwrote the purchase with a pending one; reload so the
-    // screens show the real state.
-    loadMySubscription();
   }
 
-  /// Resets the stack to the home tabs and refreshes every tab.
-  void _goHome({String? message, String? thenOpen}) {
+  /// Back to the home tabs. When the plan changed, the profile and the tabs
+  /// reload so signal access matches the new plan.
+  void _goHome({String? message, String? thenOpen, bool planChanged = false}) {
     if (Get.isSnackbarOpen) Get.closeAllSnackbars();
     Get.offAllNamed(AppRoutes.bottomNavScreen);
 
     Future.delayed(const Duration(milliseconds: 250), () async {
-      try {
-        if (Get.isRegistered<AuthController>()) {
-          await Get.find<AuthController>().refreshCurrentUser();
-        }
-      } catch (_) {}
-
-      try {
-        if (Get.isRegistered<BottomNavController>()) {
-          final nav = Get.find<BottomNavController>();
-          nav.selectedIndex.value = 0; // Home screen (SignalScreen)
-          nav.refreshAllTabs();
-        }
-      } catch (_) {}
-
+      if (planChanged) {
+        try {
+          if (Get.isRegistered<AuthController>()) {
+            await Get.find<AuthController>().refreshCurrentUser();
+          }
+          if (Get.isRegistered<BottomNavController>()) {
+            final nav = Get.find<BottomNavController>();
+            nav.selectedIndex.value = 0;
+            nav.refreshAllTabs();
+          }
+        } catch (_) {}
+      }
       if (thenOpen != null) Get.toNamed(thenOpen);
       if (message != null) _showSuccess(message);
     });
   }
 
-  // ─── Snackbar helpers ────────────────────────────────────────────────────
+  // ─── Snackbars ────────────────────────────────────────────────────────────
 
-  void _showError(String msg) {
-    if (Get.isSnackbarOpen) Get.closeAllSnackbars();
-    Get.snackbar(
-      'Error',
-      msg,
-      backgroundColor: const Color(0xFF3A1010),
-      colorText: Colors.white,
-      snackPosition: SnackPosition.TOP,
-      margin: const EdgeInsets.all(16),
-      borderRadius: 12,
-      duration: const Duration(seconds: 4),
-      icon: const Icon(Icons.error_outline, color: Colors.redAccent),
-    );
-  }
-
-  void _showInfo(String title, String msg) {
+  void _snack(
+      String title, String msg, Color bg, IconData icon, Color iconColor,
+      {int seconds = 3}) {
     if (Get.isSnackbarOpen) Get.closeAllSnackbars();
     Get.snackbar(
       title,
       msg,
-      backgroundColor: const Color(0xFF1E1840),
+      backgroundColor: bg,
       colorText: Colors.white,
       snackPosition: SnackPosition.TOP,
       margin: const EdgeInsets.all(16),
       borderRadius: 12,
-      duration: const Duration(seconds: 3),
-      icon: const Icon(Icons.info_outline, color: Color(0xFF9B6BFF)),
+      duration: Duration(seconds: seconds),
+      icon: Icon(icon, color: iconColor),
     );
   }
 
-  void _showSuccess(String msg) {
-    if (Get.isSnackbarOpen) Get.closeAllSnackbars();
-    Get.snackbar(
-      'Success',
-      msg,
-      backgroundColor: const Color(0xFF0F3A1A),
-      colorText: Colors.white,
-      snackPosition: SnackPosition.TOP,
-      margin: const EdgeInsets.all(16),
-      borderRadius: 12,
-      duration: const Duration(seconds: 3),
-      icon: const Icon(Icons.check_circle_outline, color: Colors.greenAccent),
-    );
-  }
+  void _showError(String msg) => _snack('Error', msg, const Color(0xFF3A1010),
+      Icons.error_outline, Colors.redAccent,
+      seconds: 4);
 
-  // ─── Dispose ─────────────────────────────────────────────────────────────
+  void _showInfo(String title, String msg) => _snack(title, msg,
+      const Color(0xFF1E1840), Icons.info_outline, const Color(0xFF9B6BFF));
+
+  void _showSuccess(String msg) => _snack('Success', msg,
+      const Color(0xFF0F3A1A), Icons.check_circle_outline, Colors.greenAccent);
 
   @override
   void onClose() {

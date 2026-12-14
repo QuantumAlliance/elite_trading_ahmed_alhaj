@@ -3,7 +3,6 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../../../authentication/presentation/widget/Elevatedbutton.dart';
-import '../../data/model/plan_model.dart';
 import '../controller/subscriptions_controller.dart';
 import '../widget/progress_step_header.dart';
 
@@ -35,26 +34,26 @@ class ConformTrial extends GetView<SubscriptionsController> {
                   SizedBox(height: 28.h),
 
                   Obx(() => Text(
-                    controller.isTrialEligible.value
-                        ? 'Confirm Your Trial'
-                        : 'Confirm Purchase',
-                    style: GoogleFonts.poppins(
-                      fontSize: 24.sp,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                    ),
-                  )),
+                        controller.isTrialEligible.value
+                            ? 'Confirm Your Trial'
+                            : 'Confirm Purchase',
+                        style: GoogleFonts.poppins(
+                          fontSize: 24.sp,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      )),
                   SizedBox(height: 8.h),
                   Obx(() => Text(
-                    controller.isTrialEligible.value
-                        ? 'Review your plan before activating.'
-                        : 'Review your subscription details.',
-                    style: GoogleFonts.poppins(
-                      fontSize: 13.sp,
-                      fontWeight: FontWeight.w400,
-                      color: Colors.white54,
-                    ),
-                  )),
+                        controller.isTrialEligible.value
+                            ? 'Review your plan before activating.'
+                            : 'Review your subscription details.',
+                        style: GoogleFonts.poppins(
+                          fontSize: 13.sp,
+                          fontWeight: FontWeight.w400,
+                          color: Colors.white54,
+                        ),
+                      )),
 
                   SizedBox(height: 22.h),
 
@@ -89,8 +88,8 @@ class ConformTrial extends GetView<SubscriptionsController> {
                                   color: const Color(0xFF00000000)
                                       .withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(20.r),
-                                  border:
-                                      Border.all(color: const Color(0xFFBFA06D)),
+                                  border: Border.all(
+                                      color: const Color(0xFFBFA06D)),
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
@@ -198,13 +197,13 @@ class ConformTrial extends GetView<SubscriptionsController> {
                     decoration: BoxDecoration(
                       color: const Color(0xFF1B1830),
                       borderRadius: BorderRadius.circular(14.r),
-                      border:
-                          Border.all(color: Colors.white.withValues(alpha: 0.06)),
+                      border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.06)),
                     ),
                     child: Obx(() {
                       final plan = controller.selectedPlan;
                       final planLabel = plan != null
-                          ? '${plan.name} — \$${plan.price.toStringAsFixed(0)}/mo'
+                          ? '${plan.name} — \$${plan.monthlyPrice.toStringAsFixed(0)}/mo'
                           : '—';
 
                       return Column(
@@ -271,8 +270,8 @@ class ConformTrial extends GetView<SubscriptionsController> {
                     decoration: BoxDecoration(
                       color: const Color(0xFF1B1830),
                       borderRadius: BorderRadius.circular(14.r),
-                      border:
-                          Border.all(color: Colors.white.withValues(alpha: 0.06)),
+                      border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.06)),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -287,15 +286,10 @@ class ConformTrial extends GetView<SubscriptionsController> {
                           ),
                         ),
                         SizedBox(height: 12.h),
-                        // Dynamic features from selected plan, fallback to static list
+                        // Features of the selected plan, from the API.
                         Obx(() {
-                          final features = controller.selectedPlan?.features
-                                  .isNotEmpty ==
-                              true
-                              ? controller.selectedPlan!.features
-                              : trialIncludedFeatures
-                                  .map((f) => f.label)
-                                  .toList();
+                          final features = controller.selectedPlan?.features ??
+                              const <String>[];
                           return Column(
                             children: features
                                 .map(
@@ -342,17 +336,18 @@ class ConformTrial extends GetView<SubscriptionsController> {
                               const Color(0xFFFF5A6B26).withValues(alpha: 0.5)),
                     ),
                     child: Obx(() {
-                      final price = controller.selectedPlan?.price
+                      // A trial continues on the monthly plan.
+                      final price = controller.selectedPlan?.monthlyPrice
                               .toStringAsFixed(0) ??
                           '0';
                       final chargeDate = controller.firstChargeDate;
                       final text = controller.isTrialEligible.value
                           ? 'Your subscription will automatically renew at '
-                            '\$$price/month '
-                            '${chargeDate.isEmpty ? 'when the free trial ends' : 'on $chargeDate'} '
-                            'unless you cancel before that date. Cancel anytime in Settings.'
+                              '\$$price/month '
+                              '${chargeDate.isEmpty ? 'when the free trial ends' : 'on $chargeDate'} '
+                              'unless you cancel before that date. Cancel anytime in Settings.'
                           : 'By tapping "Purchase Now", you agree to be charged '
-                            '\$$price/month starting today. Cancel anytime in Settings.';
+                              '\$$price/month starting today. Cancel anytime in Settings.';
                       return Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [

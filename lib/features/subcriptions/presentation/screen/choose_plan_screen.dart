@@ -10,11 +10,15 @@ import '../controller/subscriptions_controller.dart';
 import '../widget/premium_widgets.dart';
 import '../widget/progress_step_header.dart';
 
-/// Badge for the plan the user is on right now, or null.
+/// Badge for the plan the user is on right now, or null. A paid plan is
+/// "current" only on the tab of the cycle it was bought on: Forex monthly
+/// is not the current plan on the Yearly tab (there it's a billing switch).
+/// A trial has no real billing cycle, so its badge shows on both tabs.
 String? _currentBadge(PlanAction action, SubscriptionPlan plan) {
   final active = action.active;
   if (active == null || !active.matchesPlan(plan)) return null;
-  return active.isTrial ? 'YOUR FREE TRIAL' : 'CURRENT PLAN';
+  if (active.isTrial) return 'YOUR FREE TRIAL';
+  return active.billingCycle == action.cycle ? 'CURRENT PLAN' : null;
 }
 
 class ChoosePlanScreen extends GetView<SubscriptionsController> {
@@ -34,88 +38,118 @@ class ChoosePlanScreen extends GetView<SubscriptionsController> {
                 child: const ProgressStepHeader(currentStep: 2, totalSteps: 4),
               ),
               Expanded(
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.fromLTRB(20.w, 24.h, 20.w, 24.h),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('MEMBERSHIP',
-                          style: Premium.label(color: Premium.gold)),
-                      SizedBox(height: 6.h),
-                      Text(
-                        'Choose Your Plan',
-                        style: GoogleFonts.poppins(
-                          fontSize: 26.sp,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                          height: 1.2,
+                child: CustomScrollView(
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(20.w, 24.h, 20.w, 0),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('MEMBERSHIP',
+                                style: Premium.label(color: Premium.gold)),
+                            SizedBox(height: 6.h),
+                            Text(
+                              'Choose Your Plan',
+                              style: GoogleFonts.poppins(
+                                fontSize: 26.sp,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                                height: 1.2,
+                              ),
+                            ),
+                            SizedBox(height: 6.h),
+                            Obx(() => Text(
+                                  controller.isTrialEligible.value
+                                      ? (controller
+                                              .trialDurationShortLabel.isEmpty
+                                          ? 'Start with a free trial. Cancel anytime.'
+                                          : 'Start with ${controller.trialDurationShortLabel} free. Cancel anytime.')
+                                      : 'Professional signals, chosen for how you trade.',
+                                  style: GoogleFonts.poppins(
+                                    fontSize: 13.sp,
+                                    color: Colors.white60,
+                                  ),
+                                )),
+                            SizedBox(height: 10.h),
+                          ],
                         ),
                       ),
-                      SizedBox(height: 6.h),
-                      Obx(() => Text(
-                            controller.isTrialEligible.value
-                                ? (controller.trialDurationShortLabel.isEmpty
-                                    ? 'Start with a free trial. Cancel anytime.'
-                                    : 'Start with ${controller.trialDurationShortLabel} free. Cancel anytime.')
-                                : 'Professional signals, chosen for how you trade.',
-                            style: GoogleFonts.poppins(
-                              fontSize: 13.sp,
-                              color: Colors.white60,
-                            ),
-                          )),
-                      SizedBox(height: 20.h),
-                      _BillingToggle(controller: controller),
-                      SizedBox(height: 26.h),
+                    ),
 
-                      // ── Plan cards ───────────────────────────────────────
-                      Obx(() {
-                        if (controller.isPlansLoading.value) {
-                          return const _PlansLoader();
-                        }
-                        if (controller.plansError.value.isNotEmpty) {
-                          return _PlansError(
-                            message: controller.plansError.value,
-                            onRetry: controller.loadPlans,
-                          );
-                        }
-                        if (controller.plans.isEmpty) {
-                          return _PlansError(
-                            message: 'No plans available right now.',
-                            onRetry: controller.loadPlans,
-                          );
-                        }
-                        // Read so the badges rebuild when these load.
-                        controller.currentPurchase.value;
-                        controller.purchases.length;
-                        final cycle = controller.billingCycle.value;
-                        return Column(
-                          children: controller.plans
-                              .map(
-                                (plan) => Padding(
-                                  padding: EdgeInsets.only(bottom: 18.h),
-                                  child: _PlanCard(
-                                    plan: plan,
-                                    isSelected: controller.selectedPlanId.value ==
-                                        plan.id,
-                                    cycle: cycle,
-                                    currentBadge: _currentBadge(
-                                        controller.actionFor(plan), plan),
-                                    onTap: () => controller.selectPlan(plan.id),
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                        );
-                      }),
+                    // Monthly / Yearly stays on screen while the plans scroll.
+                    SliverPersistentHeader(
+                      pinned: true,
+                      delegate: _PinnedToggle(
+                        controller: controller,
+                        height: 52.h + 20.h,
+                      ),
+                    ),
 
-                      SizedBox(height: 8.h),
-                      Text('COMPARE PLANS', style: Premium.label()),
-                      SizedBox(height: 10.h),
-                      _ComparisonTable(controller: controller),
-                      SizedBox(height: 16.h),
-                      const _TrustRow(),
-                    ],
-                  ),
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(20.w, 16.h, 20.w, 24.h),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            // ── Plan cards ───────────────────────────────────────
+                            Obx(() {
+                              // Also wait for the current plan on the first open,
+                              // so the CURRENT PLAN badge and the preselected card
+                              // don't jump in after the cards are drawn.
+                              if (controller.isPlansLoading.value ||
+                                  controller.isSubscriptionLoading.value) {
+                                return const _PlansLoader();
+                              }
+                              if (controller.plansError.value.isNotEmpty) {
+                                return _PlansError(
+                                  message: controller.plansError.value,
+                                  onRetry: controller.loadPlans,
+                                );
+                              }
+                              if (controller.plans.isEmpty) {
+                                return _PlansError(
+                                  message: 'No plans available right now.',
+                                  onRetry: controller.loadPlans,
+                                );
+                              }
+                              // Read so the badges rebuild when these load.
+                              controller.currentPurchase.value;
+                              controller.purchases.length;
+                              final cycle = controller.billingCycle.value;
+                              return Column(
+                                children: controller.plans
+                                    .map(
+                                      (plan) => Padding(
+                                        padding: EdgeInsets.only(bottom: 18.h),
+                                        child: _PlanCard(
+                                          plan: plan,
+                                          isSelected:
+                                              controller.selectedPlanId.value ==
+                                                  plan.id,
+                                          cycle: cycle,
+                                          currentBadge: _currentBadge(
+                                              controller.actionFor(plan), plan),
+                                          onTap: () =>
+                                              controller.selectPlan(plan.id),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                              );
+                            }),
+
+                            SizedBox(height: 8.h),
+                            Text('COMPARE PLANS', style: Premium.label()),
+                            SizedBox(height: 10.h),
+                            _ComparisonTable(controller: controller),
+                            SizedBox(height: 16.h),
+                            const _TrustRow(),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
 
@@ -152,15 +186,15 @@ class _BottomBar extends StatelessWidget {
         controller.purchases.length;
         final cycle = controller.billingCycle.value;
         final action = plan == null ? null : controller.actionFor(plan);
-        final yearlyBlock =
-            plan == null ? null : controller.yearlyUnavailableReason(plan);
-        final blocked = (action?.isBlocked ?? false) || yearlyBlock != null;
+        final cycleBlock =
+            plan == null ? null : controller.cycleUnavailableReason(plan);
+        final blocked = (action?.isBlocked ?? false) || cycleBlock != null;
 
         final String text;
         if (plan == null) {
           text = 'Continue';
-        } else if (yearlyBlock != null) {
-          text = 'Yearly coming soon';
+        } else if (cycleBlock != null) {
+          text = 'Not available ${cycle.api}';
         } else if (action!.type == PlanActionType.subscribe &&
             controller.isTrialEligible.value) {
           text = 'Start Free Trial';
@@ -200,7 +234,7 @@ class _BottomBar extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      cycle == 'yearly' && plan.hasYearly ? ' /yr' : ' /mo',
+                      ' /${cycle.short}',
                       style: GoogleFonts.poppins(
                           fontSize: 12.sp, color: Colors.white54),
                     ),
@@ -211,9 +245,8 @@ class _BottomBar extends StatelessWidget {
               Padding(
                 padding: EdgeInsets.only(bottom: 10.h),
                 child: Text(
-                  yearlyBlock ??
-                      SubscriptionRules.blockedReason(
-                          action!.active!, DateTime.now()),
+                  cycleBlock ??
+                      SubscriptionRules.blockedReason(action!.active!),
                   textAlign: TextAlign.center,
                   style: GoogleFonts.poppins(
                       fontSize: 11.5.sp, color: Colors.white54),
@@ -221,7 +254,7 @@ class _BottomBar extends StatelessWidget {
               ),
             PremiumButton(
               text: text,
-              icon: yearlyBlock != null
+              icon: cycleBlock != null
                   ? Icons.schedule
                   : blocked
                       ? Icons.check_circle
@@ -244,6 +277,43 @@ String _money(double v) =>
 
 // ── Monthly / Yearly toggle ────────────────────────────────────────────────
 
+/// Pins the Monthly / Yearly toggle under the step header. It is clear at
+/// rest and gets the page colour once cards scroll beneath it.
+class _PinnedToggle extends SliverPersistentHeaderDelegate {
+  final SubscriptionsController controller;
+  final double height;
+  _PinnedToggle({required this.controller, required this.height});
+
+  @override
+  double get minExtent => height;
+  @override
+  double get maxExtent => height;
+
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlaps) {
+    // Once the title has scrolled away the header is stuck at the top and the
+    // cards pass beneath it (shrinkOffset > 0), so it needs a solid fill.
+    final stuck = overlaps || shrinkOffset > 0;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      padding: EdgeInsets.symmetric(horizontal: 20.w, vertical: 10.h),
+      decoration: BoxDecoration(
+        color: stuck ? Premium.bg : Premium.bg.withValues(alpha: 0),
+        border: Border(
+          bottom: BorderSide(
+            color: Colors.white.withValues(alpha: stuck ? 0.06 : 0),
+          ),
+        ),
+      ),
+      child: _BillingToggle(controller: controller),
+    );
+  }
+
+  @override
+  bool shouldRebuild(_PinnedToggle old) =>
+      old.controller != controller || old.height != height;
+}
+
 class _BillingToggle extends StatelessWidget {
   final SubscriptionsController controller;
   const _BillingToggle({required this.controller});
@@ -251,11 +321,11 @@ class _BillingToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Obx(() {
-      final yearly = controller.billingCycle.value == 'yearly';
-      final best = controller.plans
-          .map((p) => p.yearlySavingsPercent)
-          .fold<int>(0, (a, b) => b > a ? b : a);
-      final yearlyTag = !controller.anyYearlyAvailable
+      final yearly = controller.isYearly;
+      final best = controller.bestYearlySavingsPercent;
+      // Straight from the API: a saving tag when yearly is offered, "SOON"
+      // while no plan offers it.
+      final yearlyTag = !controller.anyOffered(BillingCycle.yearly)
           ? 'SOON'
           : best > 0
               ? 'SAVE $best%'
@@ -297,13 +367,15 @@ class _BillingToggle extends StatelessWidget {
                   _ToggleOption(
                     label: 'Monthly',
                     selected: !yearly,
-                    onTap: () => controller.setBillingCycle('monthly'),
+                    onTap: () =>
+                        controller.setBillingCycle(BillingCycle.monthly),
                   ),
                   _ToggleOption(
                     label: 'Yearly',
                     tag: yearlyTag,
                     selected: yearly,
-                    onTap: () => controller.setBillingCycle('yearly'),
+                    onTap: () =>
+                        controller.setBillingCycle(BillingCycle.yearly),
                   ),
                 ],
               ),
@@ -431,7 +503,7 @@ class _PlansError extends StatelessWidget {
 class _PlanCard extends StatelessWidget {
   final SubscriptionPlan plan;
   final bool isSelected;
-  final String cycle;
+  final BillingCycle cycle;
   final String? currentBadge;
   final VoidCallback onTap;
 
@@ -448,14 +520,13 @@ class _PlanCard extends StatelessWidget {
     final borderColor = isSelected
         ? Premium.gold.withValues(alpha: 0.8)
         : Colors.white.withValues(alpha: 0.08);
-    final yearly = cycle == 'yearly';
-    final unavailable = yearly && !plan.hasYearly;
-    final priceText = unavailable ? '—' : '\$${_money(plan.priceFor(cycle))}';
-    final perText = unavailable
-        ? 'yearly soon'
-        : yearly
-            ? 'per year'
-            : 'per month';
+    final offer = plan.offer(cycle);
+    final unavailable = offer == null;
+    final priceText = unavailable ? '—' : '\$${_money(offer.price)}';
+    final perText =
+        unavailable ? 'not offered ${cycle.api}' : 'per ${cycle.unit}';
+    final perMonth = offer?.pricePerMonth;
+    final saving = offer?.savingsPercent ?? 0;
 
     return GestureDetector(
       onTap: onTap,
@@ -468,16 +539,17 @@ class _PlanCard extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(22.r),
               gradient: LinearGradient(
+                // Opaque dark tones on both sides, so the 250 ms blend between
+                // selected and unselected never passes through a pale colour
+                // (blending into translucent white made both cards flash).
                 colors: isSelected
-                    ? [const Color(0xFF34196B), const Color(0xFF1A1236)]
-                    : [
-                        Colors.white.withValues(alpha: 0.06),
-                        Colors.white.withValues(alpha: 0.02),
-                      ],
+                    ? const [Color(0xFF34196B), Color(0xFF1A1236)]
+                    : const [Color(0xFF1C1733), Color(0xFF151127)],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
-              border: Border.all(color: borderColor, width: isSelected ? 1.5 : 1),
+              border:
+                  Border.all(color: borderColor, width: isSelected ? 1.5 : 1),
               boxShadow: isSelected
                   ? [
                       BoxShadow(
@@ -560,15 +632,15 @@ class _PlanCard extends StatelessWidget {
                           perText,
                           style: GoogleFonts.poppins(
                               fontSize: 10.sp,
-                              color: unavailable
-                                  ? Premium.amber
-                                  : Colors.white38),
+                              color:
+                                  unavailable ? Premium.amber : Colors.white38),
                         ),
-                        if (yearly && plan.hasYearly) ...[
+                        if (cycle == BillingCycle.yearly &&
+                            perMonth != null) ...[
                           SizedBox(height: 2.h),
                           Text(
-                            '\$${plan.yearlyPerMonth!.toStringAsFixed(2)}/mo'
-                            '${plan.yearlySavingsPercent > 0 ? ' · save ${plan.yearlySavingsPercent}%' : ''}',
+                            '\$${perMonth.toStringAsFixed(2)}/mo'
+                            '${saving > 0 ? ' · save $saving%' : ''}',
                             style: GoogleFonts.poppins(
                               fontSize: 10.sp,
                               fontWeight: FontWeight.w600,
@@ -582,7 +654,8 @@ class _PlanCard extends StatelessWidget {
                 ),
                 if (plan.features.isNotEmpty) ...[
                   SizedBox(height: 14.h),
-                  Divider(color: Colors.white.withValues(alpha: 0.08), height: 1),
+                  Divider(
+                      color: Colors.white.withValues(alpha: 0.08), height: 1),
                   SizedBox(height: 14.h),
                   ...plan.features.take(4).map(
                         (f) => Padding(

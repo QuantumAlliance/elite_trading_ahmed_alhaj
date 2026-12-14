@@ -1,4 +1,4 @@
-package com.example.elitetrading
+package com.signal.elitetrading
 
 import io.flutter.embedding.android.FlutterActivity
 

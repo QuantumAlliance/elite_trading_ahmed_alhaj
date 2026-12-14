@@ -29,12 +29,6 @@ class _MySubscriptionScreenState extends State<MySubscriptionScreen> {
   static const _amber = Color(0xFFE0A11F);
 
   @override
-  void initState() {
-    super.initState();
-    controller.refreshMySubscription();
-  }
-
-  @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Premium.bg,
@@ -56,95 +50,95 @@ class _MySubscriptionScreenState extends State<MySubscriptionScreen> {
       body: PremiumBackground(
         child: SafeArea(
           child: RefreshIndicator(
-        color: _purple,
-        onRefresh: () => controller.loadMySubscription(),
-        child: Obx(() {
-          final loading = controller.isSubscriptionLoading.value ||
-              controller.isPlansLoading.value;
-          final active = controller.activeSubscription;
-          final history = controller.purchases.toList();
-          final abandoned = controller.abandonedCheckout;
-          final now = DateTime.now();
+            color: _purple,
+            onRefresh: controller.refreshMySubscription,
+            child: Obx(() {
+              final active = controller.activeSubscription;
+              final history = controller.purchases.toList();
+              final abandoned = controller.abandonedCheckout;
+              final now = DateTime.now();
 
-          if (loading && active == null && history.isEmpty) {
-            return const Center(
-              child: CircularProgressIndicator(color: _purple, strokeWidth: 2),
-            );
-          }
+              // Wait for /user/current before drawing anything: the history
+              // can arrive first, and drawing then would flash "No active
+              // subscription" for a user who has one.
+              if (controller.isSubscriptionLoading.value && active == null) {
+                return const Center(
+                  child:
+                      CircularProgressIndicator(color: _purple, strokeWidth: 2),
+                );
+              }
 
-          return ListView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: EdgeInsets.fromLTRB(20.w, 8.h, 20.w, 32.h),
-            children: [
-              if (active == null)
-                _NoPlanCard(onChoose: () => controller.openPlanList())
-              else
-                ...[
-                  MembershipCard(
-                    planName: active.planName,
-                    memberName: controller.memberName,
-                    statusLabel: active.isTrial ? 'FREE TRIAL' : 'ACTIVE',
-                    validThrough: active.endDate == null
-                        ? null
-                        : SubscriptionRules.formatDate(active.endDate!),
-                    priceLabel: active.isTrial
-                        ? 'Free trial · no charge'
-                        : '\$${active.amount.toStringAsFixed(2)} / '
-                            '${active.billingCycle == 'yearly' ? 'year' : 'month'}',
-                    assetPath:
-                        controller.currentPlanDetails.value?.localEmojiAsset,
-                  ),
+              return ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: EdgeInsets.fromLTRB(20.w, 8.h, 20.w, 32.h),
+                children: [
+                  if (active == null)
+                    _NoPlanCard(onChoose: () => controller.openPlanList())
+                  else ...[
+                    MembershipCard(
+                      planName: active.planName,
+                      memberName: controller.memberName,
+                      statusLabel: active.isTrial ? 'FREE TRIAL' : 'ACTIVE',
+                      validThrough:
+                          SubscriptionRules.formatDate(active.endDate),
+                      priceLabel: active.isTrial
+                          ? 'Free trial · no charge'
+                          : '\$${active.amount.toStringAsFixed(2)} / '
+                              '${active.billingCycle.unit}',
+                      assetPath: controller.activePlan?.localEmojiAsset,
+                    ),
+                    SizedBox(height: 16.h),
+                    _ActivePlanCard(
+                      active: active,
+                      plan: controller.activePlan,
+                      now: now,
+                    ),
+                  ],
                   SizedBox(height: 16.h),
-                  _ActivePlanCard(
-                    active: active,
-                    plan: controller.currentPlanDetails.value,
-                    now: now,
+                  if (active != null) ..._actions(active, now),
+                  if (abandoned != null) ...[
+                    SizedBox(height: 16.h),
+                    _Notice(
+                      icon: Icons.info_outline,
+                      color: _amber,
+                      text:
+                          'Your ${abandoned.subscriptionName} checkout is not '
+                          'confirmed yet. If you completed the payment, it '
+                          'activates as soon as it is confirmed, so please '
+                          'don\'t pay again. If you left checkout early, '
+                          'nothing was charged.',
+                    ),
+                  ],
+                  if (controller.subscriptionError.value.isNotEmpty) ...[
+                    SizedBox(height: 16.h),
+                    _Notice(
+                      icon: Icons.error_outline,
+                      color: Colors.redAccent,
+                      text: controller.subscriptionError.value,
+                    ),
+                  ],
+                  SizedBox(height: 26.h),
+                  Text(
+                    'PURCHASE HISTORY',
+                    style: GoogleFonts.poppins(
+                      fontSize: 11.sp,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1.2,
+                      color: Colors.white38,
+                    ),
                   ),
+                  SizedBox(height: 10.h),
+                  if (history.isEmpty)
+                    Text(
+                      'No purchases yet.',
+                      style: GoogleFonts.poppins(
+                          fontSize: 13.sp, color: Colors.white54),
+                    )
+                  else
+                    ...history.map((p) => _HistoryTile(purchase: p, now: now)),
                 ],
-              SizedBox(height: 16.h),
-              if (active != null) ..._actions(active, now),
-              if (abandoned != null) ...[
-                SizedBox(height: 16.h),
-                _Notice(
-                  icon: Icons.info_outline,
-                  color: _amber,
-                  text: 'Your ${abandoned.subscriptionName} checkout is not '
-                      'confirmed yet. If you completed the payment, it '
-                      'activates as soon as it is confirmed, so please '
-                      'don\'t pay again. If you left checkout early, '
-                      'nothing was charged.',
-                ),
-              ],
-              if (controller.subscriptionError.value.isNotEmpty) ...[
-                SizedBox(height: 16.h),
-                _Notice(
-                  icon: Icons.error_outline,
-                  color: Colors.redAccent,
-                  text: controller.subscriptionError.value,
-                ),
-              ],
-              SizedBox(height: 26.h),
-              Text(
-                'PURCHASE HISTORY',
-                style: GoogleFonts.poppins(
-                  fontSize: 11.sp,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 1.2,
-                  color: Colors.white38,
-                ),
-              ),
-              SizedBox(height: 10.h),
-              if (history.isEmpty)
-                Text(
-                  'No purchases yet.',
-                  style: GoogleFonts.poppins(
-                      fontSize: 13.sp, color: Colors.white54),
-                )
-              else
-                ...history.map((p) => _HistoryTile(purchase: p, now: now)),
-            ],
-          );
-        }),
+              );
+            }),
           ),
         ),
       ),
@@ -152,8 +146,8 @@ class _MySubscriptionScreenState extends State<MySubscriptionScreen> {
   }
 
   List<Widget> _actions(ActiveSubscription active, DateTime now) {
-    final plan = controller.plans
-        .firstWhereOrNull((p) => active.matchesPlan(p));
+    final plan =
+        controller.plans.firstWhereOrNull((p) => active.matchesPlan(p));
     final action = plan == null ? null : controller.actionFor(plan);
 
     return [
@@ -186,7 +180,7 @@ class _MySubscriptionScreenState extends State<MySubscriptionScreen> {
       if (action?.type == PlanActionType.currentPlan) ...[
         SizedBox(height: 10.h),
         Text(
-          SubscriptionRules.blockedReason(active, now),
+          SubscriptionRules.blockedReason(active),
           textAlign: TextAlign.center,
           style: GoogleFonts.poppins(fontSize: 11.sp, color: Colors.white38),
         ),
@@ -215,7 +209,7 @@ class _ActivePlanCard extends StatelessWidget {
     final color = active.isTrial
         ? const Color(0xFF9B6BFF)
         : _MySubscriptionScreenState._green;
-    final ending = daysLeft != null && daysLeft <= 3;
+    final ending = daysLeft <= 3;
 
     return GlassCard(
       borderColor: color.withValues(alpha: 0.35),
@@ -230,7 +224,7 @@ class _ActivePlanCard extends StatelessWidget {
                   size: 16.sp, color: color),
             ],
           ),
-          if (daysLeft != null) ...[
+          ...[
             SizedBox(height: 12.h),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -247,13 +241,12 @@ class _ActivePlanCard extends StatelessWidget {
                         : Colors.white,
                   ),
                 ),
-                if (active.endDate != null)
-                  Text(
-                    '${active.isTrial ? 'Trial ends' : 'Valid until'} '
-                    '${SubscriptionRules.formatDate(active.endDate!)}',
-                    style: GoogleFonts.poppins(
-                        fontSize: 11.sp, color: Colors.white54),
-                  ),
+                Text(
+                  '${active.isTrial ? 'Trial ends' : 'Valid until'} '
+                  '${SubscriptionRules.formatDate(active.endDate)}',
+                  style: GoogleFonts.poppins(
+                      fontSize: 11.sp, color: Colors.white54),
+                ),
               ],
             ),
             if (progress != null) ...[
@@ -270,11 +263,17 @@ class _ActivePlanCard extends StatelessWidget {
             ],
           ],
           SizedBox(height: 14.h),
-          _Row('Price',
-              active.isTrial ? 'Free' : '\$${active.amount.toStringAsFixed(2)}'),
-          _Row('Billing', active.billingCycle == 'yearly' ? 'Yearly' : 'Monthly'),
-          if (active.startDate != null)
-            _Row('Started', SubscriptionRules.formatDate(active.startDate!)),
+          _Row(
+              'Price',
+              active.isTrial
+                  ? 'Free'
+                  : '\$${active.amount.toStringAsFixed(2)}'),
+          _Row(
+              'Billing',
+              active.billingCycle == BillingCycle.yearly
+                  ? 'Yearly'
+                  : 'Monthly'),
+          _Row('Started', SubscriptionRules.formatDate(active.startDate)),
           if (features.isNotEmpty) ...[
             Divider(color: Colors.white.withValues(alpha: 0.1), height: 22.h),
             ...features.map(
@@ -354,7 +353,7 @@ class _HistoryTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final status = purchase.statusLabelAt(now);
-    final live = purchase.isLiveAt(now);
+    final live = purchase.grantsAccessAt(now);
     final color = live
         ? _MySubscriptionScreenState._green
         : purchase.isPending
@@ -477,7 +476,8 @@ class _Row extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Text(label,
-              style: GoogleFonts.poppins(fontSize: 12.sp, color: Colors.white54)),
+              style:
+                  GoogleFonts.poppins(fontSize: 12.sp, color: Colors.white54)),
           Text(value,
               style: GoogleFonts.poppins(
                   fontSize: 13.sp,

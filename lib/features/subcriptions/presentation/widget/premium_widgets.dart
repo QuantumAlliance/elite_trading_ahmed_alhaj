@@ -86,7 +86,10 @@ class _Glow extends StatelessWidget {
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         gradient: RadialGradient(
-          colors: [color.withValues(alpha: opacity), color.withValues(alpha: 0)],
+          colors: [
+            color.withValues(alpha: opacity),
+            color.withValues(alpha: 0)
+          ],
         ),
       ),
     );
@@ -98,7 +101,8 @@ class GlassCard extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry? padding;
   final Color? borderColor;
-  const GlassCard({super.key, required this.child, this.padding, this.borderColor});
+  const GlassCard(
+      {super.key, required this.child, this.padding, this.borderColor});
 
   @override
   Widget build(BuildContext context) {
@@ -354,12 +358,14 @@ class _CardField extends StatelessWidget {
   final String label;
   final String value;
   final bool end;
-  const _CardField({required this.label, required this.value, this.end = false});
+  const _CardField(
+      {required this.label, required this.value, this.end = false});
 
   @override
   Widget build(BuildContext context) {
     return Column(
-      crossAxisAlignment: end ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      crossAxisAlignment:
+          end ? CrossAxisAlignment.end : CrossAxisAlignment.start,
       children: [
         Text(label, style: Premium.label()),
         SizedBox(height: 2.h),
@@ -390,7 +396,8 @@ class _Ring extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        border: Border.all(color: Premium.gold.withValues(alpha: 0.12), width: 1.2),
+        border:
+            Border.all(color: Premium.gold.withValues(alpha: 0.12), width: 1.2),
       ),
     );
   }

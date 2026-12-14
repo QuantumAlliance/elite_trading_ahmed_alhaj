@@ -78,6 +78,8 @@ abstract class AppPages {
     GetPage(
       name: AppRoutes.subscripFirstPage,
       page: () => const SubscripFirstPage(),
+      binding: BindingsBuilder(
+          () => Get.find<SubscriptionsController>().onTrialOfferOpened()),
     ),
     GetPage(
       name: AppRoutes.choosePlanScreen,
@@ -85,19 +87,25 @@ abstract class AppPages {
       // Every open shows the cached plans at once and refreshes plans, trial
       // status and the current subscription in the background.
       binding: BindingsBuilder(
-          () => Get.find<SubscriptionsController>().refreshPlansQuietly()),
+          () => Get.find<SubscriptionsController>().onChoosePlanOpened()),
     ),
     GetPage(
       name: AppRoutes.addPrementScreen,
       page: () => const AddPrementScreen(),
+      binding: BindingsBuilder(
+          () => Get.find<SubscriptionsController>().onTrialOfferOpened()),
     ),
     GetPage(
       name: AppRoutes.conformTrial,
       page: () => const ConformTrial(),
+      binding: BindingsBuilder(
+          () => Get.find<SubscriptionsController>().onTrialOfferOpened()),
     ),
     GetPage(
       name: AppRoutes.mySubscriptionScreen,
       page: () => const MySubscriptionScreen(),
+      binding: BindingsBuilder(
+          () => Get.find<SubscriptionsController>().onMySubscriptionOpened()),
     ),
 
     //------------------------------Signal-------------------

@@ -7,6 +7,7 @@ class ApiConstants {
   /// • Real device (LAN) → http://192.168.x.x:2002
   /// • Production        → https://your-domain.com
   static const String baseUrl = 'https://api.elitetradersignals.com';
+  //static const String baseUrl = 'https://sabbir2004.ssh.bd';
 
   // Stripe webhook secrets belong on the backend only. Never add a
   // `whsec_` / `sk_` key here: anything in the app can be extracted.

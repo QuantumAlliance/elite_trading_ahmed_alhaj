@@ -305,11 +305,8 @@ class ProfileController extends GetxController {
       Get.toNamed(AppRoutes.mySubscriptionScreen);
       return;
     }
-    if (Get.isRegistered<SubscriptionsController>()) {
-      final subscriptions = Get.find<SubscriptionsController>();
-      subscriptions.currentStep.value = 2;
-      if (!subscriptions.isPlansLoading.value) subscriptions.loadPlans();
-    }
+    // The plan screen's route binding loads what it needs.
+    Get.find<SubscriptionsController>().currentStep.value = 2;
     Get.toNamed(AppRoutes.choosePlanScreen);
   }
 

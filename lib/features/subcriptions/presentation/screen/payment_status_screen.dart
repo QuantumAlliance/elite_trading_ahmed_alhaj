@@ -35,11 +35,14 @@ class PaymentStatusScreen extends GetView<SubscriptionsController> {
           final glow = switch (state) {
             ActivationState.success => Premium.gold,
             ActivationState.delayed => Premium.amber,
+            ActivationState.failed => Colors.redAccent,
             _ => Premium.purple,
           };
           final child = switch (state) {
             ActivationState.success => _Success(controller: controller),
             ActivationState.delayed => _Delayed(controller: controller),
+            ActivationState.failed =>
+              _Delayed(controller: controller, failed: true),
             _ => _Verifying(controller: controller),
           };
           return PremiumBackground(
@@ -285,9 +288,8 @@ class _Success extends StatelessWidget {
         ? purchase!.features
         : plan?.features ?? const <String>[];
     final amount = controller.activationAmount.value;
-    final cycle = (purchase?.billingCycle ?? 'monthly') == 'yearly'
-        ? 'year'
-        : 'month';
+    final cycle =
+        (purchase?.billingCycle ?? controller.activationCycle.value).unit;
 
     return SingleChildScrollView(
       padding: EdgeInsets.symmetric(horizontal: 22.w),
@@ -380,8 +382,8 @@ class _Success extends StatelessWidget {
                                 child: Text(f,
                                     style: GoogleFonts.poppins(
                                         fontSize: 12.5.sp,
-                                        color: Colors.white.withValues(
-                                            alpha: 0.85))),
+                                        color: Colors.white
+                                            .withValues(alpha: 0.85))),
                               ),
                             ],
                           ),
@@ -415,11 +417,15 @@ class _Success extends StatelessWidget {
 
 class _Delayed extends StatelessWidget {
   final SubscriptionsController controller;
-  const _Delayed({required this.controller});
+
+  /// The checkout failed or expired instead of just taking long.
+  final bool failed;
+  const _Delayed({required this.controller, this.failed = false});
 
   @override
   Widget build(BuildContext context) {
     final planName = controller.activationPlan.value?.name ?? 'your plan';
+    final tone = failed ? Colors.redAccent : Premium.amber;
     return SingleChildScrollView(
       padding: EdgeInsets.symmetric(horizontal: 24.w),
       child: Column(
@@ -431,19 +437,24 @@ class _Delayed extends StatelessWidget {
               height: 92.w,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: Premium.amber.withValues(alpha: 0.12),
-                border: Border.all(
-                    color: Premium.amber.withValues(alpha: 0.5), width: 1.5),
+                color: tone.withValues(alpha: 0.12),
+                border:
+                    Border.all(color: tone.withValues(alpha: 0.5), width: 1.5),
               ),
-              child: Icon(Icons.hourglass_top_rounded,
-                  size: 42.sp, color: Premium.amber),
+              child: Icon(
+                  failed ? Icons.close_rounded : Icons.hourglass_top_rounded,
+                  size: 42.sp,
+                  color: tone),
             ),
           ),
           SizedBox(height: 24.h),
-          Text('ALMOST THERE', style: Premium.label(color: Premium.amber)),
+          Text(failed ? 'NOT COMPLETED' : 'ALMOST THERE',
+              style: Premium.label(color: tone)),
           SizedBox(height: 8.h),
           Text(
-            'Activation is taking longer than usual',
+            failed
+                ? 'The payment did not go through'
+                : 'Activation is taking longer than usual',
             textAlign: TextAlign.center,
             style: GoogleFonts.poppins(
               fontSize: 21.sp,
@@ -453,36 +464,53 @@ class _Delayed extends StatelessWidget {
           ),
           SizedBox(height: 22.h),
           GlassCard(
-            borderColor: Premium.amber.withValues(alpha: 0.3),
+            borderColor: tone.withValues(alpha: 0.3),
             child: Column(
-              children: [
-                _InfoLine(
-                  icon: Icons.verified_outlined,
-                  color: Premium.green,
-                  text: 'Stripe accepted your payment.',
-                ),
-                _InfoLine(
-                  icon: Icons.sync,
-                  color: Premium.amber,
-                  text: 'Our server has not confirmed it yet. $planName '
-                      'activates on its own as soon as it does.',
-                ),
-                _InfoLine(
-                  icon: Icons.do_not_disturb_on_outlined,
-                  color: Colors.redAccent,
-                  text: 'Please don\'t pay again.',
-                  isLast: true,
-                ),
-              ],
+              children: failed
+                  ? [
+                      _InfoLine(
+                        icon: Icons.credit_card_off_outlined,
+                        color: Colors.redAccent,
+                        text: 'Stripe reports this checkout as failed or '
+                            'expired. $planName was not activated.',
+                      ),
+                      _InfoLine(
+                        icon: Icons.verified_user_outlined,
+                        color: Premium.green,
+                        text: 'Your current access is unchanged.',
+                        isLast: true,
+                      ),
+                    ]
+                  : [
+                      _InfoLine(
+                        icon: Icons.verified_outlined,
+                        color: Premium.green,
+                        text: 'Stripe accepted your payment.',
+                      ),
+                      _InfoLine(
+                        icon: Icons.sync,
+                        color: Premium.amber,
+                        text: 'Our server has not confirmed it yet. $planName '
+                            'activates on its own as soon as it does.',
+                      ),
+                      _InfoLine(
+                        icon: Icons.do_not_disturb_on_outlined,
+                        color: Colors.redAccent,
+                        text: 'Please don\'t pay again.',
+                        isLast: true,
+                      ),
+                    ],
             ),
           ),
           SizedBox(height: 28.h),
-          PremiumButton(
-            text: 'Check Again',
-            icon: Icons.refresh_rounded,
-            onTap: controller.pollActivation,
-          ),
-          SizedBox(height: 12.h),
+          if (!failed) ...[
+            PremiumButton(
+              text: 'Check Again',
+              icon: Icons.refresh_rounded,
+              onTap: controller.pollActivation,
+            ),
+            SizedBox(height: 12.h),
+          ],
           PremiumButton(
             text: 'Go to Home',
             primary: false,

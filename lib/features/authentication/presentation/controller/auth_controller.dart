@@ -84,7 +84,8 @@ class AuthController extends GetxController {
   }
 
   String _friendlyError(AppException e) {
-    if (e is NoInternetException) return 'No internet. Please check your connection.';
+    if (e is NoInternetException)
+      return 'No internet. Please check your connection.';
     if (e is TimeoutException) return 'Request timed out. Try again.';
     if (e is ServerException) return e.message; // already user-facing
     return FriendlyErrors.generic;
@@ -101,8 +102,10 @@ class AuthController extends GetxController {
   final TextEditingController firstNameController = TextEditingController();
   final TextEditingController lastNameController = TextEditingController();
   final TextEditingController registerEmailController = TextEditingController();
-  final TextEditingController registerPasswordController = TextEditingController();
-  final TextEditingController confirmPasswordController = TextEditingController();
+  final TextEditingController registerPasswordController =
+      TextEditingController();
+  final TextEditingController confirmPasswordController =
+      TextEditingController();
   final RxBool isRegisterLoading = false.obs;
 
   Future<void> onRegisterPressed() async {
@@ -123,7 +126,8 @@ class AuthController extends GetxController {
       otpController.clear();
       otpErrorText.value = '';
       // Navigate to OTP screen for registration verification
-      Get.toNamed(AppRoutes.verificationScreen, arguments: {'flow': 'register'});
+      Get.toNamed(AppRoutes.verificationScreen,
+          arguments: {'flow': 'register'});
     } on AppException catch (e) {
       _showError(_friendlyError(e));
     } catch (e) {
@@ -136,7 +140,8 @@ class AuthController extends GetxController {
   // ─── SIGN IN ──────────────────────────────────────────────────────────────
 
   final TextEditingController signInEmailController = TextEditingController();
-  final TextEditingController signInPasswordController = TextEditingController();
+  final TextEditingController signInPasswordController =
+      TextEditingController();
   final RxBool rememberMe = false.obs;
   final RxBool isSignInLoading = false.obs;
 
@@ -167,25 +172,26 @@ class AuthController extends GetxController {
       }
       await _storage.setString(StorageKeys.userId, result.user.id);
       await _storage.setString(StorageKeys.userEmail, result.user.email);
-      await _storage.setString(
-          StorageKeys.userName, result.user.displayName);
+      await _storage.setString(StorageKeys.userName, result.user.displayName);
 
       currentUser.value = result.user;
-      signInPasswordController.clear();
 
       _showSuccess('Welcome back, ${result.user.displayName}!');
 
       // Skip subscription gate when user already has an active/trial plan
       final hasActiveSub = result.user.isSubscriptionActive;
+      // The sign-in screen stays in its loading state while the next screen
+      // slides in: clearing the password or the spinner here would redraw
+      // the form for a frame (a visible flicker). Both reset on sign-out.
       Get.offAllNamed(
         hasActiveSub ? AppRoutes.bottomNavScreen : AppRoutes.choosePlanScreen,
       );
     } on AppException catch (e) {
+      isSignInLoading.value = false;
       _showError(_friendlyError(e));
     } catch (e) {
-      _showError('Unexpected error. Please try again.');
-    } finally {
       isSignInLoading.value = false;
+      _showError('Unexpected error. Please try again.');
     }
   }
 
@@ -283,7 +289,8 @@ class AuthController extends GetxController {
     otpErrorText.value = '';
 
     try {
-      final newToken = await _authService.resendOtp(tempToken: _tempToken.value);
+      final newToken =
+          await _authService.resendOtp(tempToken: _tempToken.value);
       _tempToken.value = newToken;
       _showSuccess('A new OTP has been sent to your email.');
     } on AppException catch (e) {
@@ -343,6 +350,10 @@ class AuthController extends GetxController {
     await _storage.remove(StorageKeys.userEmail);
     currentUser.value = null;
     _tempToken.value = '';
+    // The sign-in form was left loading with the password in it (see
+    // onSignInPressed); reset it before anyone sees it again.
+    signInPasswordController.clear();
+    isSignInLoading.value = false;
   }
 
   void _dropSessionControllers() {
@@ -379,9 +390,8 @@ class AuthController extends GetxController {
   Future<bool> validateStoredSession() async {
     if (!_storage.hasAuthToken) return false;
     try {
-      final user = await _authService
-          .myProfile()
-          .timeout(const Duration(seconds: 8));
+      final user =
+          await _authService.myProfile().timeout(const Duration(seconds: 8));
       currentUser.value = user;
       return true;
     } on UnauthorizedException {

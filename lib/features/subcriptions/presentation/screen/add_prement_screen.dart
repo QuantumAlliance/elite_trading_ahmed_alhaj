@@ -34,7 +34,8 @@ class AddPrementScreen extends GetView<SubscriptionsController> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('CHECKOUT', style: Premium.label(color: Premium.gold)),
+                      Text('CHECKOUT',
+                          style: Premium.label(color: Premium.gold)),
                       SizedBox(height: 6.h),
                       Text(
                         'Confirm Your Plan',
@@ -238,7 +239,7 @@ class _CheckoutBar extends StatelessWidget {
 
 class _PlanSummaryCard extends StatelessWidget {
   final SubscriptionPlan plan;
-  final String cycle;
+  final BillingCycle cycle;
   const _PlanSummaryCard({required this.plan, required this.cycle});
 
   @override
@@ -309,10 +310,7 @@ class _PlanSummaryCard extends StatelessWidget {
                         color: Colors.white,
                       ),
                     ),
-                    Text(
-                        cycle == 'yearly' && plan.hasYearly
-                            ? 'per year'
-                            : 'per month',
+                    Text('per ${cycle.unit}',
                         style: GoogleFonts.poppins(
                             fontSize: 10.sp, color: Colors.white38)),
                   ],
@@ -441,13 +439,12 @@ class _CouponBox extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: Premium.green.withValues(alpha: 0.08),
                   borderRadius: BorderRadius.circular(12.r),
-                  border: Border.all(
-                      color: Premium.green.withValues(alpha: 0.4)),
+                  border:
+                      Border.all(color: Premium.green.withValues(alpha: 0.4)),
                 ),
                 child: Row(
                   children: [
-                    Icon(Icons.check_circle,
-                        size: 18.sp, color: Premium.green),
+                    Icon(Icons.check_circle, size: 18.sp, color: Premium.green),
                     SizedBox(width: 10.w),
                     Expanded(
                       child: Text(
@@ -569,7 +566,7 @@ class _OrderSummary extends StatelessWidget {
             SizedBox(height: 14.h),
             _Line(
               label: plan != null
-                  ? '${plan.name} · ${controller.billingCycle.value}'
+                  ? '${plan.name} · ${controller.billingCycle.value.api}'
                   : 'Plan',
               value: plan != null
                   ? '\$${controller.planPrice.toStringAsFixed(2)}'
